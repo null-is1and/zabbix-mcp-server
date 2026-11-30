@@ -28,6 +28,28 @@ CONFIG_DIR="/etc/zabbix-mcp"
 LOG_DIR="/var/log/zabbix-mcp"
 SERVICE_USER="zabbix-mcp"
 SERVICE_NAME="zabbix-mcp-server"
+# Not ${SERVICE_NAME}: the MCP server that ships with Zabbix 8.0 is packaged
+# as zabbix-mcp-server too and owns /etc/logrotate.d/zabbix-mcp-server.
+LOGROTATE_FILE="/etc/logrotate.d/zabbix-mcp"
+# zabbix-mcp-server.service is also the unit name of the MCP server packaged
+# with Zabbix 8.0, and that package's scripts act on the name, which on a host
+# with this server means on this server (read from the 8.0.0 packages and
+# played through on real systemd, Ubuntu 24.04 and AlmaLinux 9):
+#   deb  install:           enables the name, starts it (a no-op while it runs)
+#   deb  upgrade:           restarts it
+#   deb  remove:            STOPS it
+#   deb  purge:             deletes its boot symlink
+#   rpm  first install:     applies the system preset, which DISABLES it
+#   rpm  upgrade:           marks it for a restart
+# Two things keep the server up through all of that:
+#   - it is enabled at boot through a second unit under a name of its own
+#     (GUARD_NAME, with an alias), which nothing else touches;
+#   - a path unit watches the packaged unit file and starts the server again
+#     when that package is installed, upgraded or removed (RECOVER_NAME).
+GUARD_NAME="zabbix-mcp-initmax"
+GUARD_ALIASES=("zabbix-mcp")
+RECOVER_NAME="zabbix-mcp-initmax-recover"
+PACKAGED_UNIT_DIRS=("/usr/lib/systemd/system" "/lib/systemd/system")
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DEFAULT_PORT=8080
 PYTHON_BIN=""
@@ -567,6 +589,7 @@ check_health() {
     error "Health check failed after $max_attempts attempts!"
     error "Test manually: curl ${curl_opts[*]} $url"
     error "Check logs:    tail -f $LOG_DIR/server.log"
+    return 1
 }
 
 # --------------------------------------------------------------------------- #
@@ -583,6 +606,11 @@ install_systemd_unit() {
 Description=Zabbix MCP Server
 Documentation=https://github.com/initMAX/zabbix-mcp-server
 After=network.target
+# stopping or restarting zabbix-mcp-initmax.service stops or restarts this one
+PartOf=zabbix-mcp-initmax.service
+# watches the unit file of the Zabbix 8.0 package of the same name: removing
+# that package stops this unit name, the watcher starts the server again
+Wants=zabbix-mcp-initmax-recover.path
 
 [Service]
 Type=simple
@@ -625,12 +653,33 @@ RestrictSUIDSGID=yes
 RestrictNamespaces=yes
 ReadWritePaths=/var/log/zabbix-mcp /etc/zabbix-mcp
 
+# Report output directory for [reporting].output_dir. StateDirectory
+# creates it with the right ownership on every start AND makes it
+# writable under ProtectSystem=strict - without this the whole
+# filesystem is read-only to the service and saving a report fails
+# with EROFS no matter how the directory is owned.
+# An operator pointing output_dir somewhere else must add that path
+# here (systemctl edit zabbix-mcp-server) for the same reason.
+StateDirectory=zabbix-mcp/reports
+StateDirectoryMode=0750
+
 [Install]
 WantedBy=multi-user.target
 UNIT
+    install_guard_unit
+    if (( ! GUARD_INSTALLED )); then
+        # zabbix-mcp-initmax.service is somebody else's unit here: the server
+        # is not tied to it, and there is no watcher to pull in
+        sed -i \
+            -e '/^# stopping or restarting zabbix-mcp-initmax.service /d' \
+            -e '/^PartOf=zabbix-mcp-initmax.service$/d' \
+            -e '/^# watches the unit file of the Zabbix 8.0 package /,/^Wants=zabbix-mcp-initmax-recover.path$/d' \
+            "/etc/systemd/system/${SERVICE_NAME}.service"
+    fi
     if command -v systemctl &>/dev/null; then
         if spin "Reloading systemd" systemctl daemon-reload; then
-            :
+            refresh_boot_enablement
+            start_recover_watch
         else
             warn "systemctl daemon-reload failed — if running in a container, this is expected."
         fi
@@ -648,8 +697,14 @@ install_logrotate() {
         return 0
     fi
     info "Installing logrotate config..."
-    cat > "/etc/logrotate.d/${SERVICE_NAME}" <<'LOGROTATE'
-/var/log/zabbix-mcp/*.log {
+    if remove_legacy_logrotate; then
+        ok "Logrotate config moved from /etc/logrotate.d/${SERVICE_NAME} to $LOGROTATE_FILE"
+    fi
+    # server.log only. The glob *.log took audit.log with it: copytruncate
+    # emptied it every night, and it is the only source of the portal's
+    # audit page (the audit writer rotates its own file by size).
+    cat > "$LOGROTATE_FILE" <<'LOGROTATE'
+/var/log/zabbix-mcp/server.log {
     daily
     rotate 30
     compress
@@ -660,6 +715,272 @@ install_logrotate() {
     create 0640 zabbix-mcp zabbix-mcp
 }
 LOGROTATE
+}
+
+# zabbix-mcp-initmax.service: the unit this server is enabled through. It does
+# nothing itself; it requires zabbix-mcp-server.service, so starting it (at
+# boot, once it is enabled) starts the server, and the server is PartOf it,
+# so stopping or restarting it stops or restarts the server. Enabling it also
+# enables the server's own unit (Also=), disabling it disables both.
+#
+# What this buys: whatever another package does to the name
+# zabbix-mcp-server.service (see the comment at GUARD_NAME), the server still
+# starts at boot. Seen on real systemd with the Zabbix 8.0 package: without
+# this unit, installing its RPM next to this server, or purging its deb, left
+# the server disabled, and nothing ran after the next reboot.
+#
+# zabbix-mcp.service is declared as an alias of it (systemd creates the
+# symlink on enable and removes it on disable); a name that already belongs
+# to another unit is left alone.
+GUARD_INSTALLED=0
+GUARD_ALIASES_DECLARED=()
+
+unit_name_is_free() {
+    # $1: unit name without .service. Free = no unit of that name anywhere,
+    # or a leftover of ours (a symlink to one of this project's two units).
+    local name="$1" path="/etc/systemd/system/$1.service" dir
+    if [[ -L "$path" ]]; then
+        case "$(readlink "$path")" in
+            *"${SERVICE_NAME}.service"|*"${GUARD_NAME}.service") return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    [[ -e "$path" ]] && return 1
+    for dir in /usr/lib/systemd/system /lib/systemd/system /run/systemd/system; do
+        [[ -e "$dir/$name.service" ]] && return 1
+    done
+    return 0
+}
+
+install_guard_unit() {
+    local guard="/etc/systemd/system/${GUARD_NAME}.service" alias path
+    GUARD_INSTALLED=0
+    GUARD_ALIASES_DECLARED=()
+    if [[ -f "$guard" && ! -L "$guard" ]] && ! grep -q "^Requires=${SERVICE_NAME}.service" "$guard" 2>/dev/null; then
+        warn "Unit name ${GUARD_NAME}.service belongs to another unit; the server is enabled under ${SERVICE_NAME}.service only."
+        return 0
+    fi
+    # an alias symlink of an earlier layout must go first: writing through it
+    # would overwrite the unit it points to
+    rm -f "$guard"
+    for alias in "${GUARD_ALIASES[@]}"; do
+        path="/etc/systemd/system/${alias}.service"
+        if unit_name_is_free "$alias"; then
+            [[ -L "$path" ]] && rm -f "$path"   # systemd makes it again, pointing at the right unit
+            GUARD_ALIASES_DECLARED+=("$alias")
+        else
+            warn "Unit name ${alias}.service belongs to another unit; not used as an alias."
+        fi
+    done
+    cat > "$guard" <<UNIT
+[Unit]
+Description=Zabbix MCP Server (initMAX): starts ${SERVICE_NAME}.service at boot under a name no other package touches
+Documentation=https://github.com/initMAX/zabbix-mcp-server
+Requires=${SERVICE_NAME}.service
+After=${SERVICE_NAME}.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+
+[Install]
+WantedBy=multi-user.target
+Also=${SERVICE_NAME}.service
+UNIT
+    if (( ${#GUARD_ALIASES_DECLARED[@]} )); then
+        echo "Alias=${GUARD_ALIASES_DECLARED[*]/%/.service}" >> "$guard"
+    fi
+    GUARD_INSTALLED=1
+    install_recover_units
+}
+
+# zabbix-mcp-initmax-recover.path / .service: the deb of the Zabbix 8.0
+# package stops the unit name zabbix-mcp-server.service when it is removed
+# (its prerm), and on this host that name is this server. Nothing in systemd
+# tells that stop from an operator's own, so it cannot be refused; what can be
+# seen is its cause: the packaged unit file changes (it is deleted right after
+# the stop, replaced on an upgrade, created on an install). The path unit
+# watches that file and then starts the server again, when the server is
+# enabled at boot (an operator who disabled it keeps it down). It runs
+# whenever the server has been started (Wants= in the server's unit).
+#
+# A stop by hand is left alone: no package touched the file. The one case
+# where the server comes back unasked is a stop by hand followed, in the same
+# boot, by installing, upgrading or removing that package while the server is
+# still enabled; the package's own scripts start the shared name on install
+# and upgrade anyway.
+install_recover_units() {
+    # One watch per real directory a package may put the unit in: on a merged
+    # /usr, /lib is a symlink to /usr/lib and would be the same file twice.
+    local dir watched=""
+    for dir in "${PACKAGED_UNIT_DIRS[@]}"; do
+        if [[ -d "$dir" && "$(readlink -f "$dir" 2>/dev/null)" == "$dir" ]]; then
+            watched+="PathChanged=${dir}/${SERVICE_NAME}.service"$'\n'
+        fi
+    done
+    [[ -n "$watched" ]] || watched="PathChanged=${PACKAGED_UNIT_DIRS[0]}/${SERVICE_NAME}.service"$'\n'
+    cat > "/etc/systemd/system/${RECOVER_NAME}.path" <<UNIT
+[Unit]
+Description=Zabbix MCP Server (initMAX): watches the unit file of the zabbix-mcp-server package that ships with Zabbix 8.0
+Documentation=https://github.com/initMAX/zabbix-mcp-server
+
+[Path]
+${watched}Unit=${RECOVER_NAME}.service
+UNIT
+    cat > "/etc/systemd/system/${RECOVER_NAME}.service" <<UNIT
+[Unit]
+Description=Zabbix MCP Server (initMAX): start the server again after the zabbix-mcp-server package of Zabbix 8.0 was installed, upgraded or removed
+Documentation=https://github.com/initMAX/zabbix-mcp-server
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'if systemctl is-enabled --quiet ${GUARD_NAME}.service; then systemctl start --no-block ${GUARD_NAME}.service; fi'
+UNIT
+}
+
+# The watcher starts with the server; a server that is running already (an
+# update that did not restart it yet) gets it now. The unit the server is
+# enabled through is started as well, so that its state says what is true
+# without waiting for the next boot; the server is running, so this starts
+# nothing else.
+start_recover_watch() {
+    (( GUARD_INSTALLED )) || return 0
+    command -v systemctl &>/dev/null || return 0
+    if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+        systemctl start "${RECOVER_NAME}.path" &>/dev/null || true
+        if systemctl is-enabled --quiet "$GUARD_NAME" 2>/dev/null; then
+            systemctl start "$GUARD_NAME" &>/dev/null || true
+        fi
+    fi
+    return 0
+}
+
+# A server that is enabled already (an update of an existing installation, or
+# the Zabbix 8.0 package enabled the shared name before this installer took
+# it over) is enabled through the guard unit as well.
+refresh_boot_enablement() {
+    (( GUARD_INSTALLED )) || return 0
+    command -v systemctl &>/dev/null || return 0
+    if systemctl is-enabled --quiet "$SERVICE_NAME" 2>/dev/null || systemctl is-enabled --quiet "$GUARD_NAME" 2>/dev/null; then
+        if systemctl enable "$GUARD_NAME" &>/dev/null; then
+            ok "Enabled at boot through ${GUARD_NAME}.service (a unit name of its own)"
+        else
+            warn "Could not enable ${GUARD_NAME}.service; run: sudo systemctl enable $GUARD_NAME"
+        fi
+    fi
+    return 0
+}
+
+remove_guard_unit() {
+    local guard="/etc/systemd/system/${GUARD_NAME}.service" alias path
+    if [[ -f "/etc/systemd/system/${RECOVER_NAME}.path" || -f "/etc/systemd/system/${RECOVER_NAME}.service" ]]; then
+        if command -v systemctl &>/dev/null; then
+            systemctl stop "${RECOVER_NAME}.path" "${RECOVER_NAME}.service" &>/dev/null || true
+        fi
+        rm -f "/etc/systemd/system/${RECOVER_NAME}.path" "/etc/systemd/system/${RECOVER_NAME}.service"
+    fi
+    if [[ -f "$guard" || -L "$guard" ]] && { [[ -L "$guard" ]] || grep -q "^Requires=${SERVICE_NAME}.service" "$guard" 2>/dev/null; }; then
+        if command -v systemctl &>/dev/null; then
+            systemctl disable --now "$GUARD_NAME" &>/dev/null || true
+        fi
+        rm -f "$guard"
+    fi
+    for alias in "${GUARD_ALIASES[@]}" "$GUARD_NAME"; do
+        path="/etc/systemd/system/${alias}.service"
+        if [[ -L "$path" ]]; then
+            case "$(readlink "$path")" in
+                *"${SERVICE_NAME}.service"|*"${GUARD_NAME}.service") rm -f "$path" ;;
+            esac
+        fi
+    done
+    rm -f "/etc/systemd/system/multi-user.target.wants/${GUARD_NAME}.service"
+}
+
+# Before v1.42 the logrotate config was /etc/logrotate.d/zabbix-mcp-server,
+# the path the Zabbix 8.0 package of the same name ships. Remove it only when
+# it is ours (it rotates /var/log/zabbix-mcp), never the packaged one.
+remove_legacy_logrotate() {
+    local legacy="/etc/logrotate.d/${SERVICE_NAME}"
+    if [[ -f "$legacy" ]] && grep -q '/var/log/zabbix-mcp/' "$legacy" 2>/dev/null; then
+        rm -f "$legacy"
+        return 0
+    fi
+    return 1
+}
+
+# Zabbix 8.0 comes with an MCP server of its own, packaged as
+# zabbix-mcp-server: /usr/lib/systemd/system/zabbix-mcp-server.service. The
+# unit this installer writes to /etc/systemd/system has the same name and
+# takes precedence: this server takes the name over, on purpose, and the
+# packaged one no longer starts by it. The package's files are not touched
+# and its process is not stopped here; the operator is told what the name
+# means from now on and how to run the packaged server next to this one.
+#
+# This installer never puts a unit under /usr/lib or /lib, so a unit of
+# that name found there belongs to somebody else's package.
+packaged_unit_path() {
+    local unit dir
+    for dir in "${PACKAGED_UNIT_DIRS[@]}"; do
+        unit="${dir}/${SERVICE_NAME}.service"
+        if [[ -f "$unit" ]]; then
+            echo "$unit"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# True when the unit name is active and its main process is not this server:
+# the packaged server, started before this installer's unit took the name.
+foreign_server_running() {
+    command -v systemctl &>/dev/null || return 1
+    systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null || return 1
+    local pid cmd
+    pid="$(systemctl show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || true)"
+    [[ -n "$pid" && "$pid" != "0" && -r "/proc/$pid/cmdline" ]] || return 1
+    cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+    [[ -n "$cmd" && "$cmd" != *"$INSTALL_DIR"* ]]
+}
+
+# The packaged server does not start until it is configured (its default
+# config lacks the mandatory FrontendURL), and its unit has Restart=on-failure:
+# once somebody tried to start it, or the host was rebooted with the unit
+# enabled (the package enables it), systemd retries it every ten seconds. The
+# moment this installer's unit takes the name, the next retry would start THIS
+# server, before its config has been edited. A unit of that name that is
+# failing is therefore stopped first; one that runs properly is left alone.
+quiesce_failing_packaged_unit() {
+    packaged_unit_path >/dev/null || return 0
+    command -v systemctl &>/dev/null || return 0
+    [[ -f "/etc/systemd/system/${SERVICE_NAME}.service" ]] && return 0   # the name is already ours
+    local state
+    state="$(systemctl show -p ActiveState --value "$SERVICE_NAME" 2>/dev/null || true)"
+    if [[ "$state" == "activating" || "$state" == "failed" ]]; then
+        systemctl stop "$SERVICE_NAME" &>/dev/null || true
+        systemctl reset-failed "$SERVICE_NAME" &>/dev/null || true
+        info "The packaged ${SERVICE_NAME}.service was failing to start (it is not configured);"
+        info "its restart loop was stopped, so that it does not start this server before you have"
+        info "edited the config."
+    fi
+    return 0
+}
+
+warn_packaged_zabbix_mcp_server() {
+    local unit
+    unit="$(packaged_unit_path)" || return 0
+    warn "Another ${SERVICE_NAME}.service is on this host: $unit"
+    warn "(Zabbix 8.0 ships an MCP server of its own under the same package and unit name)."
+    warn "This server takes the name over: the unit in /etc/systemd/system has precedence, so"
+    warn "'systemctl start|restart|enable ${SERVICE_NAME}' means THIS server from now on."
+    if foreign_server_running; then
+        warn "The packaged server is running under that name right now. It keeps running until the"
+        warn "unit is restarted: 'sudo systemctl restart ${SERVICE_NAME}' replaces it with this server"
+        warn "('start' does nothing while it runs)."
+    fi
+    warn "The package's files are not touched. To run the packaged server as well, give it a unit"
+    warn "name of its own; see README: The MCP server shipped with Zabbix 8.0."
+    return 0
 }
 
 # --------------------------------------------------------------------------- #
@@ -929,8 +1250,10 @@ do_install() {
     install_package
 
     # systemd + logrotate
+    quiesce_failing_packaged_unit
     install_systemd_unit
     install_logrotate
+    warn_packaged_zabbix_mcp_server
 
     # Verify permissions (catches issues from re-runs or partial earlier installs)
     check_permissions
@@ -953,8 +1276,21 @@ do_install() {
     echo
     echo "  Next steps:"
     echo "  1. Edit config:      sudo nano $CONFIG_DIR/config.toml"
-    echo "  2. Start service:    sudo systemctl start $SERVICE_NAME"
-    echo "  3. Enable on boot:   sudo systemctl enable $SERVICE_NAME"
+    if foreign_server_running; then
+        # 'start' is a no-op while the packaged server holds the name
+        echo "  2. Start service:    sudo systemctl restart $SERVICE_NAME"
+        echo "                       (restart, not start: it replaces the MCP server packaged with"
+        echo "                       Zabbix 8.0, which is running under this unit name)"
+    else
+        echo "  2. Start service:    sudo systemctl start $SERVICE_NAME"
+    fi
+    if (( GUARD_INSTALLED )); then
+        echo "  3. Enable on boot:   sudo systemctl enable --now $GUARD_NAME"
+        echo "                       (a unit name of its own that starts $SERVICE_NAME; 'systemctl enable"
+        echo "                       $SERVICE_NAME' works too, but another package can switch that one off)"
+    else
+        echo "  3. Enable on boot:   sudo systemctl enable $SERVICE_NAME"
+    fi
     echo "  4. Check status:     sudo systemctl status $SERVICE_NAME"
     echo "  5. View logs:        tail -f $LOG_DIR/server.log"
     echo "  6. Health check:     curl http://localhost:$active_port/health"
@@ -1026,7 +1362,14 @@ do_update() {
             git config --global --add safe.directory "$SCRIPT_DIR" 2>/dev/null || true
             local need_reexec=false
             local pull_output
-            if pull_output=$(git -C "$SCRIPT_DIR" pull --ff-only 2>&1); then
+            if ! git -C "$SCRIPT_DIR" symbolic-ref -q HEAD >/dev/null 2>&1; then
+                # A tag or commit was checked out on purpose (git checkout v1.43):
+                # install exactly that. The pull below failed on it and the
+                # fallback then reset the tree to the newest origin code, so
+                # there was no way to go back to a release after a bad update.
+                info "Source is at $(git -C "$SCRIPT_DIR" describe --tags --always 2>/dev/null || echo 'a fixed commit') (not on a branch): installing this version, no git pull."
+                info "To follow new releases again: cd $SCRIPT_DIR && git checkout main"
+            elif pull_output=$(git -C "$SCRIPT_DIR" pull --ff-only 2>&1); then
                 if [[ "$pull_output" != *"Already up to date"* ]]; then
                     need_reexec=true
                 fi
@@ -1035,14 +1378,27 @@ do_update() {
                 warn "Fast-forward pull failed (diverged history or local changes)."
                 local current_branch
                 current_branch=$(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")
-                info "Trying: git fetch + reset to origin/${current_branch}..."
-                if git -C "$SCRIPT_DIR" fetch origin 2>&1 && \
+                # --prune drops remote-tracking refs for branches deleted
+                # upstream. Without it a checkout left on a merged-and-
+                # deleted release branch keeps resetting to the last
+                # cached commit of a dead branch and the operator stays
+                # pinned to an old version with no visible error (#60).
+                git -C "$SCRIPT_DIR" fetch --prune origin 2>&1 || \
+                    warn "git fetch failed — working with cached refs."
+                if ! git -C "$SCRIPT_DIR" rev-parse --verify --quiet \
+                        "refs/remotes/origin/${current_branch}" >/dev/null; then
+                    warn "Branch '${current_branch}' no longer exists on origin (merged and deleted?)."
+                    info "Falling back to origin/main."
+                    current_branch="main"
+                fi
+                info "Trying: reset to origin/${current_branch}..."
+                if git -C "$SCRIPT_DIR" checkout "${current_branch}" 2>&1 && \
                    git -C "$SCRIPT_DIR" reset --hard "origin/${current_branch}" 2>&1; then
                     ok "Repository synced to latest origin/${current_branch}."
                     need_reexec=true
                 else
                     warn "Git sync failed — continuing with current local version."
-                    warn "To fix manually: cd $SCRIPT_DIR && git fetch origin && git reset --hard origin/${current_branch}"
+                    warn "To fix manually: cd $SCRIPT_DIR && git fetch --prune origin && git checkout main && git reset --hard origin/main"
                 fi
             fi
             # Re-exec with updated script to ensure new code runs new installer
@@ -1076,6 +1432,7 @@ do_update() {
     # Update systemd + logrotate (in case they changed)
     install_systemd_unit
     install_logrotate
+    warn_packaged_zabbix_mcp_server
 
     # Remove obsolete sudoers rule from older installs (no longer used —
     # the admin portal now triggers restart by exiting the process and
@@ -1098,14 +1455,29 @@ do_update() {
     # Restart service if running
     if command -v systemctl &>/dev/null; then
         if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+            if foreign_server_running; then
+                warn "Replacing the MCP server packaged with Zabbix 8.0, which was running as ${SERVICE_NAME}.service"
+            fi
             spin "Restarting $SERVICE_NAME" systemctl restart "$SERVICE_NAME"
             # Health check after restart
-            check_health "$(get_configured_port)" "$(get_configured_host)"
+            check_health "$(get_configured_port)" "$(get_configured_host)" || health_failed=1
         else
             warn "Service is not running. Start with: sudo systemctl start $SERVICE_NAME"
         fi
     else
         warn "systemctl not found - restart the server manually."
+    fi
+
+    if [[ "${health_failed:-0}" == 1 ]]; then
+        # It used to say "Update complete" and exit 0 with the service down.
+        echo
+        error "=== Update installed, but the server does not answer ==="
+        error "The new version is in place and the service was restarted; it did not come up."
+        error "Logs:  journalctl -u $SERVICE_NAME -n 50   and   tail -n 50 $LOG_DIR/server.log"
+        error "Your config.toml is unchanged apart from the backup made above."
+        error "To go back to the release that ran before (${old_version:-see CHANGELOG.md}):"
+        error "  cd $SCRIPT_DIR && git checkout v<that version> && sudo ./deploy/install.sh update"
+        exit 1
     fi
 
     echo
@@ -1132,7 +1504,7 @@ do_uninstall() {
     echo "  - Install dir:      $INSTALL_DIR (virtualenv, binaries)"
     echo "  - Config dir:       $CONFIG_DIR (config.toml)"
     echo "  - Log dir:          $LOG_DIR (server.log and rotated logs)"
-    echo "  - Logrotate config: /etc/logrotate.d/${SERVICE_NAME}"
+    echo "  - Logrotate config: $LOGROTATE_FILE"
     echo "  - Sudoers rule:     /etc/sudoers.d/${SERVICE_NAME}"
     echo "  - System user:      $SERVICE_USER"
     echo
@@ -1161,7 +1533,8 @@ do_uninstall() {
         fi
     fi
 
-    # Remove systemd unit
+    # Remove the unit the server is enabled through, then the server's own
+    remove_guard_unit
     if [[ -f "/etc/systemd/system/${SERVICE_NAME}.service" ]]; then
         rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
         ok "Removed systemd unit"
@@ -1170,11 +1543,23 @@ do_uninstall() {
         fi
     fi
 
-    # Remove logrotate config
-    if [[ -f "/etc/logrotate.d/${SERVICE_NAME}" ]]; then
-        rm -f "/etc/logrotate.d/${SERVICE_NAME}"
+    # The name is shared with the MCP server packaged with Zabbix 8.0: what was
+    # stopped and disabled above by name is, from here on, that package's unit.
+    local packaged_unit=""
+    packaged_unit="$(packaged_unit_path)" || true
+    if [[ -n "$packaged_unit" ]]; then
+        warn "The unit name ${SERVICE_NAME}.service now means $packaged_unit again"
+        warn "(the MCP server packaged with Zabbix 8.0; its files were not touched). The name was"
+        warn "stopped and disabled above; if that server should run:"
+        warn "  sudo systemctl enable --now ${SERVICE_NAME}"
+    fi
+
+    # Remove logrotate config (and the pre-1.42 file name, if it is ours)
+    if [[ -f "$LOGROTATE_FILE" ]]; then
+        rm -f "$LOGROTATE_FILE"
         ok "Removed logrotate config"
     fi
+    remove_legacy_logrotate || true
 
     # Remove sudoers rule
     if [[ -f "/etc/sudoers.d/${SERVICE_NAME}" ]]; then
@@ -1401,6 +1786,7 @@ validate_config() {
         return
     fi
     local result
+    local exit_code=0
     result=$("$INSTALL_DIR/venv/bin/python" -c "
 import sys
 config_path = sys.argv[1]
@@ -1421,6 +1807,12 @@ except ImportError as e:
 except Exception as e:
     msg = str(e)
     err_type = type(e).__name__
+    if 'Environment variable' in msg and 'is not set' in msg:
+        # \${VAR} in config.toml is resolved in the environment of the
+        # service, which this (root, sudo) shell does not have. Stopping
+        # here left an update half done: new files, old process.
+        print('Warning: ' + msg + ' - not checked here: the variable belongs to the environment of the service')
+        sys.exit(0)
     if 'TOML' in err_type or 'Toml' in err_type or 'toml' in msg.lower():
         print(f'TOML syntax error: {msg}')
     else:
@@ -1460,8 +1852,10 @@ if raw is not None:
                 print(f'Warning: admin user \"{username}\" has no password_hash')
 
 print('OK')
-" "$config_file" 2>&1)
-    local exit_code=$?
+" "$config_file" 2>&1) || exit_code=$?
+    # (|| exit_code: under set -e a failing assignment ended the script right
+    # here when the function was called on its own, so "test-config" on an
+    # invalid file exited 1 without printing why)
     if [[ $exit_code -eq 0 && "$result" == "OK" ]]; then
         ok "Config validation passed"
     elif [[ $exit_code -eq 0 ]]; then
@@ -1498,7 +1892,19 @@ migrate_legacy_token() {
     # Check if auth_token exists and no [tokens.*] sections
     if grep -qE '^\s*auth_token\s*=' "$config_file" && ! grep -q '^\[tokens\.' "$config_file"; then
         local auth_token
-        auth_token=$(grep -E '^\s*auth_token\s*=' "$config_file" | head -1 | sed 's/.*=\s*//' | tr -d ' "'\''')
+        # Read with a TOML parser: cutting the line with sed took a
+        # trailing comment into the token and cut a token with "=" in it,
+        # so the hash written below was of another string.
+        auth_token=$("$INSTALL_DIR/venv/bin/python" -c "
+import sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+with open(sys.argv[1], 'rb') as f:
+    value = tomllib.load(f).get('server', {}).get('auth_token', '')
+sys.stdout.write(value if isinstance(value, str) else '')
+" "$config_file" 2>/dev/null || true)
         if [[ -n "$auth_token" && "$auth_token" != '${'* ]]; then
             info "Migrating legacy auth_token to [tokens.legacy]..."
             # Use tomlkit for safe, idempotent write
@@ -2041,10 +2447,21 @@ do_request_tls() {
     if [[ ! -f "$CONFIG_DIR/config.toml" ]]; then
         warn "$CONFIG_DIR/config.toml does not exist - skipping config update."
     else
-        python3 - "$CONFIG_DIR/config.toml" "$CONFIG_DIR/tls/fullchain.pem" "$CONFIG_DIR/tls/privkey.pem" <<'PY'
+        # The venv's Python (a RHEL 8 box may have no "python3" at all), and
+        # a copy to go back to: with TLS on, the loader refuses an http://
+        # public_url, and the restart below then left the service down.
+        local tls_python="python3"
+        [[ -x "$INSTALL_DIR/venv/bin/python" ]] && tls_python="$INSTALL_DIR/venv/bin/python"
+        cp -p "$CONFIG_DIR/config.toml" "$CONFIG_DIR/config.toml.pre-tls"
+        "$tls_python" - "$CONFIG_DIR/config.toml" "$CONFIG_DIR/tls/fullchain.pem" "$CONFIG_DIR/tls/privkey.pem" "$hostname" <<'PY'
 import re, sys
-path, cert, key = sys.argv[1], sys.argv[2], sys.argv[3]
+path, cert, key, hostname = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 c = open(path).read()
+# public_url = "http://<this hostname>..." becomes https: the same address, now served with TLS
+m = re.search(r'^([ \t]*public_url[ \t]*=[ \t]*")http://(' + re.escape(hostname) + r')((?::\d+)?/?")', c, re.MULTILINE | re.IGNORECASE)
+if m:
+    c = c[:m.start()] + m.group(1) + "https://" + m.group(2) + m.group(3) + c[m.end():]
+    print("config.toml: public_url switched to https://")
 def upsert(c, key_name, value):
     pattern = re.compile(r'^[ \t]*' + re.escape(key_name) + r'[ \t]*=.*$', re.MULTILINE)
     new_line = f'{key_name} = "{value}"'
@@ -2057,7 +2474,17 @@ c = upsert(c, "tls_key_file", key)
 open(path, "w").write(c)
 print("config.toml: tls_cert_file + tls_key_file written")
 PY
-        ok "Updated $CONFIG_DIR/config.toml ([server].tls_cert_file / tls_key_file)"
+        if validate_config; then
+            ok "Updated $CONFIG_DIR/config.toml ([server].tls_cert_file / tls_key_file)"
+            rm -f "$CONFIG_DIR/config.toml.pre-tls"
+        else
+            cp -p "$CONFIG_DIR/config.toml.pre-tls" "$CONFIG_DIR/config.toml"
+            rm -f "$CONFIG_DIR/config.toml.pre-tls"
+            error "config.toml was put back as it was: with the TLS settings the server would not start (see above)."
+            error "The certificate is in $CONFIG_DIR/tls/. Fix the setting named above (usually [server].public_url"
+            error "has to be the https:// address), then run request-tls again."
+            exit 1
+        fi
     fi
 
     # Install a certbot deploy-hook so a renewed cert auto-restarts the
@@ -2158,7 +2585,10 @@ for arg in "$@"; do
             # --webroot / --webroot=X options that the loop above does not
             # recognise on its own. Defer unknown args to the action handler
             # rather than rejecting them here so request-tls can parse them.
-            if [[ "$COMMAND" == "request-tls" ]]; then
+            # generate-token takes the token name the same way
+            # ("generate-token claude" was refused here as an unknown
+            # argument, in every release that documented it).
+            if [[ "$COMMAND" == "request-tls" || "$COMMAND" == "generate-token" ]]; then
                 continue
             fi
             error "Unknown argument: $arg"
