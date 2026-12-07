@@ -20,8 +20,10 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import TYPE_CHECKING, Any
+
+from zabbix_mcp.timezones import zone_name
 
 if TYPE_CHECKING:
     from zabbix_mcp.client import ClientManager
@@ -29,9 +31,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger("zabbix_mcp.reporting")
 
 
-def _ts_to_str(ts: int | float) -> str:
-    """Convert a Unix timestamp to a human-readable UTC string."""
-    return datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+def _zone(tz: tzinfo | None) -> tzinfo:
+    """The zone a report renders in: *tz* when given, else UTC (pre-v1.41 behaviour)."""
+    return tz if tz is not None else timezone.utc
+
+
+def _ts_to_str(ts: int | float, tz: tzinfo | None = None) -> str:
+    """Convert a Unix timestamp to a human-readable string in *tz* (UTC by default).
+
+    The zone's name is appended, e.g. ``2026-10-01 00:00 Europe/Prague``.
+    """
+    zone = _zone(tz)
+    local = datetime.fromtimestamp(int(ts), tz=zone)
+    return local.strftime("%Y-%m-%d %H:%M ") + zone_name(zone)
 
 
 def _get_hosts(
@@ -67,12 +79,16 @@ def fetch_availability_data(
     client_manager: ClientManager,
     server_name: str,
     params: dict,
+    *,
+    tz: tzinfo | None = None,
 ) -> dict:
     """Fetch availability data for the report.
 
     Parameters in *params*:
         hostgroupid or hostids, period_from (epoch), period_to (epoch),
         service_hours (str), operational_hours (str)
+
+    *tz* is the zone the period labels are rendered in (UTC when omitted).
 
     Returns a dict suitable as Jinja2 context for ``availability.html``.
     """
@@ -87,14 +103,18 @@ def fetch_availability_data(
     for host in hosts:
         hostid = host["hostid"]
 
-        # Get events (problems) within the time range for this host
+        # Every problem that was open at some moment of the period. The
+        # problem_time_* pair also returns one that began before the period
+        # and was still open in it; time_from / time_till go by the moment a
+        # problem began, so a host that went down the day before the period
+        # and stayed down came out as 100 % available.
         events = client_manager.call(
             server_name,
             "event.get",
             {
                 "hostids": [hostid],
-                "time_from": period_from,
-                "time_till": period_to,
+                "problem_time_from": period_from,
+                "problem_time_till": period_to,
                 "source": 0,  # triggers
                 "object": 0,  # triggers
                 "value": 1,  # PROBLEM
@@ -105,14 +125,12 @@ def fetch_availability_data(
             },
         )
 
-        event_count = len(events)
-        total_events += event_count
-
-        # Calculate problem duration from events
-        problem_seconds = 0
+        # The part of the period each problem covers
+        intervals: list[tuple[int, int]] = []
         for event in events:
             event_time = int(event["clock"])
-            # Try to find the recovery event
+            start = max(event_time, period_from)
+            end = period_to  # unresolved: open until the end of the period
             if event.get("r_eventid") and event["r_eventid"] != "0":
                 recovery_events = client_manager.call(
                     server_name,
@@ -122,17 +140,24 @@ def fetch_availability_data(
                         "output": ["clock"],
                     },
                 )
-                if recovery_events:
-                    recovery_time = int(recovery_events[0]["clock"])
-                    # Clamp to the report period
-                    start = max(event_time, period_from)
-                    end = min(recovery_time, period_to)
-                    if end > start:
-                        problem_seconds += end - start
-            else:
-                # Unresolved problem — count until period_to
-                start = max(event_time, period_from)
-                problem_seconds += period_to - start
+                if not recovery_events:
+                    continue
+                end = min(int(recovery_events[0]["clock"]), period_to)
+            if end > start:
+                intervals.append((start, end))
+
+        event_count = len(intervals)
+        total_events += event_count
+
+        # Two problems open at the same time are one outage, not two: merge
+        # the intervals before adding them up.
+        problem_seconds = 0
+        covered_till = period_from
+        for start, end in sorted(intervals):
+            start = max(start, covered_till)
+            if end > start:
+                problem_seconds += end - start
+                covered_till = end
 
         if total_seconds > 0:
             availability_pct = ((total_seconds - problem_seconds) / total_seconds) * 100.0
@@ -157,8 +182,9 @@ def fetch_availability_data(
         "hosts": host_results,
         "total_events": total_events,
         "availability_pct": overall_pct,
-        "period_from": _ts_to_str(period_from),
-        "period_to": _ts_to_str(period_to),
+        "period_from": _ts_to_str(period_from, tz),
+        "period_to": _ts_to_str(period_to, tz),
+        "timezone": zone_name(_zone(tz)),
         "service_hours": params.get("service_hours", "24x7"),
         "operational_hours": params.get("operational_hours", "24x7"),
     }
@@ -171,7 +197,17 @@ def fetch_availability_data(
 # Common item keys for capacity metrics
 _CPU_KEYS = ["system.cpu.util", "system.cpu.util[,idle]"]
 _MEMORY_KEYS = ["vm.memory.utilization", "vm.memory.size[pused]"]
-_DISK_KEYS = ["vfs.fs.size[/,pused]", "vfs.fs.size[C:,pused]"]
+# Linux/Windows by Zabbix agent templates (6.0+) collect filesystem usage
+# as dependent items of vfs.fs.get, keyed vfs.fs.dependent.size[...]; the
+# plain vfs.fs.size[...] key is what older templates and hand-made items
+# use. item.get "search" is a substring match, so neither spelling finds
+# the other - look for both, newest first (#84).
+_DISK_KEYS = [
+    "vfs.fs.dependent.size[/,pused]",
+    "vfs.fs.dependent.size[C:,pused]",
+    "vfs.fs.size[/,pused]",
+    "vfs.fs.size[C:,pused]",
+]
 
 _METRIC_DEFS = [
     ("CPU Usage", _CPU_KEYS),
@@ -216,11 +252,15 @@ def fetch_capacity_host_data(
     client_manager: ClientManager,
     server_name: str,
     params: dict,
+    *,
+    tz: tzinfo | None = None,
 ) -> dict:
     """Fetch CPU/memory/disk capacity data per host.
 
     Parameters in *params*:
         hostgroupid or hostids, period_from (epoch), period_to (epoch)
+
+    *tz* is the zone the period labels are rendered in (UTC when omitted).
 
     Returns a dict suitable as Jinja2 context for ``capacity_host.html``.
     """
@@ -296,8 +336,9 @@ def fetch_capacity_host_data(
     return {
         "hosts": hosts,
         "metrics": metrics,
-        "period_from": _ts_to_str(period_from),
-        "period_to": _ts_to_str(period_to),
+        "period_from": _ts_to_str(period_from, tz),
+        "period_to": _ts_to_str(period_to, tz),
+        "timezone": zone_name(_zone(tz)),
     }
 
 
@@ -310,11 +351,15 @@ def fetch_capacity_network_data(
     client_manager: ClientManager,
     server_name: str,
     params: dict,
+    *,
+    tz: tzinfo | None = None,
 ) -> dict:
     """Fetch network bandwidth/traffic data per interface.
 
     Parameters in *params*:
         hostgroupid or hostids, period_from (epoch), period_to (epoch)
+
+    *tz* is the zone the period labels are rendered in (UTC when omitted).
 
     Returns a dict suitable as Jinja2 context for ``capacity_network.html``.
     """
@@ -362,7 +407,7 @@ def fetch_capacity_network_data(
             {
                 "hostids": [hostid],
                 "search": {"key_": "net.if"},
-                "output": ["itemid", "key_", "name"],
+                "output": ["itemid", "key_", "name", "units"],
             },
         )
 
@@ -375,11 +420,22 @@ def fetch_capacity_network_data(
                 iface_name = key[key.index("[") + 1 : key.index("]")]
                 if "," in iface_name:
                     iface_name = iface_name.split(",")[0]
+                # net.if.in["eth0"]: the quotes are key syntax, not the name
+                iface_name = iface_name.strip().strip('"').strip("'")
                 if iface_name not in iface_map:
                     iface_map[iface_name] = {}
-                if "net.if.in" in key:
+                units = str(item.get("units", "") or "")
+                if units in ("Bps", "B/s", "B"):
+                    # only an item that says it counts bytes is multiplied by 8
+                    iface_map[iface_name]["bytes"] = "1"
+                # the traffic item itself: net.if.in[eth0] or net.if.in[eth0,bytes],
+                # not net.if.in[eth0,errors] / [eth0,dropped] / [eth0,packets]
+                mode = key[key.index("[") + 1 : key.index("]")].split(",")[1:2]
+                if mode and mode[0].strip().strip('"').lower() not in ("", "bytes"):
+                    continue
+                if key.startswith("net.if.in["):
                     iface_map[iface_name]["in"] = item["itemid"]
-                elif "net.if.out" in key:
+                elif key.startswith("net.if.out["):
                     iface_map[iface_name]["out"] = item["itemid"]
 
         interfaces: list[dict[str, Any]] = []
@@ -396,8 +452,12 @@ def fetch_capacity_network_data(
                 if stats and stats["max"] > max_bps:
                     max_bps = stats["max"]
 
-            # Convert bytes/sec to Mbit/s
-            bandwidth_mbps = max_bps * 8.0 / 1_000_000.0
+            # To Mbit/s. The interface items of the Zabbix templates are bits per
+            # second already (units "bps": change per second, multiplied by 8 in
+            # preprocessing), so multiplying by 8 here printed eight times the
+            # traffic. It is done only for an item whose units say bytes.
+            factor = 8.0 if item_ids.get("bytes") else 1.0
+            bandwidth_mbps = max_bps * factor / 1_000_000.0
 
             # CPU stats for this interface context (same host-level CPU)
             cpu_stat = cpu_stats if cpu_stats else {"avg": 0.0, "min": 0.0, "max": 0.0}
@@ -409,6 +469,11 @@ def fetch_capacity_network_data(
                     "cpu_avg": cpu_stat["avg"],
                     "cpu_min": cpu_stat["min"],
                     "cpu_max": cpu_stat["max"],
+                    # False: no CPU item or no trend data, the three values
+                    # above are zeros that stand for "unknown". The numbers
+                    # stay numbers so that custom templates written against
+                    # them keep rendering; the built-in report prints n/a.
+                    "cpu_known": bool(cpu_stats),
                 }
             )
 
@@ -417,8 +482,9 @@ def fetch_capacity_network_data(
     return {
         "hosts": host_results,
         "cpu_rows": cpu_rows,
-        "period_from": _ts_to_str(period_from),
-        "period_to": _ts_to_str(period_to),
+        "period_from": _ts_to_str(period_from, tz),
+        "period_to": _ts_to_str(period_to, tz),
+        "timezone": zone_name(_zone(tz)),
     }
 
 
@@ -431,6 +497,8 @@ def fetch_backup_data(
     client_manager: ClientManager,
     server_name: str,
     params: dict,
+    *,
+    tz: tzinfo | None = None,
 ) -> dict:
     """Fetch backup status per host per day.
 
@@ -440,6 +508,9 @@ def fetch_backup_data(
         backup_item_key (str, optional — defaults to searching for common
         backup item keys)
 
+    *tz* is the zone days are cut in and period labels are rendered in
+    (UTC when omitted).
+
     Returns a dict suitable as Jinja2 context for ``backup.html``.
     """
     hosts = _get_hosts(client_manager, server_name, params)
@@ -448,21 +519,28 @@ def fetch_backup_data(
     period_label = params.get("period_label", "")
     backup_key = params.get("backup_item_key", "")
 
-    # Determine the day numbers in the report period
-    from_dt = datetime.fromtimestamp(period_from, tz=timezone.utc)
-    to_dt = datetime.fromtimestamp(period_to, tz=timezone.utc)
+    # Determine the day numbers in the report period. Days are cut at
+    # local midnight in the report zone, so a backup that ran at 23:30
+    # in Prague lands on that day and not on the next UTC day.
+    zone = _zone(tz)
+    from_dt = datetime.fromtimestamp(period_from, tz=zone)
+    to_dt = datetime.fromtimestamp(period_to, tz=zone)
 
-    # Build list of days (1-based day numbers)
-    days: list[int] = []
+    # The days of the period, oldest first. A column is labelled with the
+    # day number while that is unambiguous; a period that reaches the same
+    # day number twice (more than a month) gets "day.month." labels, or
+    # 5 October and 5 November would share one column.
+    dates: list[tuple[int, int]] = []
     current = from_dt
     while current < to_dt:
-        days.append(current.day)
-        # Advance by one day
-        next_day = current.replace(hour=0, minute=0, second=0) + timedelta(days=1)
-        current = next_day
-
-    # Remove duplicates and sort
-    days = sorted(set(days))
+        if (current.month, current.day) not in dates:
+            dates.append((current.month, current.day))
+        current = current.replace(hour=0, minute=0, second=0) + timedelta(days=1)
+    by_number = len({day for _, day in dates}) == len(dates)
+    day_label: dict[tuple[int, int], int | str] = {
+        (month, day): day if by_number else f"{day}.{month}." for month, day in dates
+    }
+    days: list[int | str] = [day_label[d] for d in dates]
 
     backup_matrix: list[dict[str, Any]] = []
 
@@ -497,7 +575,7 @@ def fetch_backup_data(
                 backup_items.extend(items)
                 break  # Use the first matching key pattern
 
-        statuses: dict[int, bool] = {}
+        statuses: dict[int | str, bool] = {}
 
         if backup_items:
             # Use the first matching item
@@ -523,18 +601,23 @@ def fetch_backup_data(
             # Group by day and determine success/failure
             for record in history:
                 ts = int(record["clock"])
-                dt = datetime.fromtimestamp(ts, tz=timezone.utc)
-                day_num = dt.day
+                dt = datetime.fromtimestamp(ts, tz=zone)
+                day_num = day_label.get((dt.month, dt.day))
+                if day_num is None:
+                    continue
 
                 value = record.get("value", "")
-                # Determine success: numeric 1/0, or string-based
+                # Determine success: numeric 1/0, or string-based. A bare
+                # "1" is covered by the numeric branch; as a keyword it made
+                # every text with the digit in it a success ("exit code 1",
+                # a date, "failed 10 jobs").
                 try:
                     numeric_val = float(value)
                     success = numeric_val >= 1.0
                 except (ValueError, TypeError):
                     value_lower = str(value).lower()
                     success = any(
-                        kw in value_lower for kw in ("success", "ok", "completed", "1")
+                        kw in value_lower for kw in ("success", "ok", "completed")
                     )
 
                 # Keep the latest status for each day
@@ -570,12 +653,12 @@ def fetch_backup_data(
                 )
 
                 # Track problem days
-                problem_days: set[int] = set()
+                problem_days: set[int | str | None] = set()
                 for event in events:
                     ts = int(event["clock"])
-                    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+                    dt = datetime.fromtimestamp(ts, tz=zone)
                     if event.get("value") == "1":  # PROBLEM
-                        problem_days.add(dt.day)
+                        problem_days.add(day_label.get((dt.month, dt.day)))
 
                 for day in days:
                     statuses[day] = day not in problem_days
@@ -586,4 +669,7 @@ def fetch_backup_data(
         "backup_matrix": backup_matrix,
         "days": days,
         "period_label": period_label,
+        "period_from": _ts_to_str(period_from, tz),
+        "period_to": _ts_to_str(period_to, tz),
+        "timezone": zone_name(zone),
     }

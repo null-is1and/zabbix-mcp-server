@@ -36,7 +36,7 @@ LLM call -> report_generate tool
               |
               v
        Jinja2 template (HTML)              <- /src/zabbix_mcp/reporting/templates/
-              |                                or /etc/zabbix-mcp/templates/ (custom)
+              |                                or /etc/zabbix-mcp/templates/ (custom; templates/ of the data directory)
               v
        WeasyPrint -> PDF bytes
               |
@@ -88,6 +88,7 @@ report_generate(
     period: str = "30d",        # "<int><d|h|m>" - days, hours, or minutes
     company: str | None = None, # overrides report_company from config
     server: str | None = None,  # multi-server: target Zabbix instance
+    template: str | None = None, # a [report_templates.<name>] to render the data with
 )
 ```
 
@@ -135,14 +136,14 @@ The recommended flow:
 2. Click **Create new** (or **Duplicate** on a built-in to start from a working template).
 3. Edit in the GrapesJS visual editor (drag & drop blocks: Header, Title, Info Table, Host Table, SLA Gauge, Graph) or switch to the **HTML** tab for direct Jinja2.
 4. Use **Preview** for a server-side render with sample data and the initMAX logo as a fallback.
-5. Save - the portal writes the HTML to `/etc/zabbix-mcp/templates/<name>.html` and adds a `[report_templates.<name>]` section to `config.toml`.
-6. Click **Restart** when the badge appears to load the new template into the running server.
+5. Save - the portal writes the HTML to `/etc/zabbix-mcp/templates/<name>.html` and adds a `[report_templates.<name>]` section to `config.toml`. Where `/etc/zabbix-mcp` is not the data directory (a user-mode install, `ZABBIX_MCP_DATA_DIR`: see [Data directory](../INSTALL.md#data-directory)) the file goes to `templates/` of that directory instead, and the same holds for every `/etc/zabbix-mcp/templates/` path on this page. A name whose file already exists there without belonging to a template is refused.
+6. The template is in use as soon as it is saved (since v1.45; before, the server had to be restarted). `report_generate` lists it in the description of its `template` parameter.
 
 ### Authoring by hand
 
 If you prefer to work outside the portal:
 
-1. Create the HTML file in `/etc/zabbix-mcp/templates/`:
+1. Create the HTML file in `/etc/zabbix-mcp/templates/` (the template directory of the [data directory](../INSTALL.md#data-directory)):
 
    ```bash
    sudo install -m 640 -o zabbix-mcp -g zabbix-mcp my_template.html /etc/zabbix-mcp/templates/
@@ -157,15 +158,15 @@ If you prefer to work outside the portal:
    template_file = "/etc/zabbix-mcp/templates/my_custom.html"
    ```
 
-3. Restart the server:
+3. Apply the change (since v1.45 no restart is needed):
 
    ```bash
-   sudo systemctl restart zabbix-mcp-server
+   sudo systemctl reload zabbix-mcp-server
    ```
 
    The startup log should show `Loaded N custom report templates`.
 
-> **Important:** custom templates registered via `[report_templates.*]` reuse the existing built-in **data fetchers**. The fetcher is selected by the `report_type` you pass to `report_generate`. There is currently no way to register a custom fetcher from the config - if your template needs different data, you will need to base it on the same context that one of the built-in fetchers produces. Custom data fetchers are tracked in the [roadmap](#limitations-and-roadmap).
+> **Important:** custom templates registered via `[report_templates.*]` reuse the existing built-in **data fetchers**. The fetcher is selected by the `report_type` you pass to `report_generate`, the custom template by `template` (e.g. `report_type=availability, template=my_custom`). A custom template named like a built-in one (`[report_templates.availability]`) replaces it for that report type. There is currently no way to register a custom fetcher from the config - if your template needs different data, you will need to base it on the same context that one of the built-in fetchers produces. Custom data fetchers are tracked in the [roadmap](#limitations-and-roadmap).
 
 ### Available context variables
 
@@ -211,8 +212,8 @@ Every template (built-in and custom) receives a common context plus the per-repo
 `backup`:
 | Variable | Type | Description |
 |---|---|---|
-| `backup_matrix` | list of `{host, statuses}` | `statuses` is a `{day_number: bool}` map (True = success) |
-| `days` | list of int | Sorted day numbers covered by the period |
+| `backup_matrix` | list of `{host, statuses}` | `statuses` is a `{day: bool}` map (True = success), keyed like the entries of `days`: the day number, or `"5.11."` when the period is longer than a month |
+| `days` | list of int (or str) | The days of the period, oldest first: day numbers, or `"5.11."` labels when the period is longer than a month |
 | `period_label` | str | From `params.period_label`, e.g. `"March 2026"` |
 
 ### CSS classes provided by `base.html`
@@ -278,7 +279,7 @@ description   = "Top noisy hosts by event count"
 template_file = "/etc/zabbix-mcp/templates/problems_summary.html"
 ```
 
-Restart the server. The new template appears in the admin portal next to the built-ins.
+Reload the server (`sudo systemctl reload zabbix-mcp-server`). The new template appears in the admin portal next to the built-ins.
 
 ---
 

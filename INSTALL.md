@@ -9,7 +9,7 @@ Two ways to deploy the Zabbix MCP Server: **on-prem** (systemd service) or **Doc
 Both methods require:
 
 - Network access to your Zabbix server(s)
-- A [Zabbix API token](https://www.zabbix.com/documentation/current/en/manual/web_interface/frontend_sections/users/api_tokens) (created in Zabbix frontend: **Users → API tokens → Create API token**)
+- A Zabbix [API token](https://www.zabbix.com/documentation/current/en/manual/web_interface/frontend_sections/users/api_tokens), created in the frontend: **Users → API tokens → Create API token**. (Zabbix 5.0 and 5.2 have no API tokens; for those two releases only there is an explicit, warned-about legacy password login - see the README section *Legacy auth* before using it)
 
 ## Option 1: On-Prem Installation (systemd)
 
@@ -72,8 +72,10 @@ See [`config.example.toml`](config.example.toml) for all available options with 
 
 ```bash
 sudo systemctl start zabbix-mcp-server
-sudo systemctl enable zabbix-mcp-server
+sudo systemctl enable --now zabbix-mcp-initmax
 ```
+
+`zabbix-mcp-initmax` is a second unit that the installer writes next to the server's own. It does nothing by itself: it starts `zabbix-mcp-server` at boot, and enabling or disabling it enables or disables both. `start`, `stop` and `restart` work under either name, and under the alias `zabbix-mcp` once the unit is enabled; the status and the journal are the server's, under `zabbix-mcp-server`. The second name is there because `zabbix-mcp-server.service` is also the unit name of the MCP server that Zabbix 8.0 packages, whose install and removal scripts enable, disable, start and stop whatever unit carries the name (see "The MCP server shipped with Zabbix 8.0" in the README). On a host without that package `systemctl enable zabbix-mcp-server` works as before.
 
 ### Step 5: Verify
 
@@ -135,11 +137,19 @@ sudo ./deploy/install.sh [COMMAND] [OPTIONS]
 | `/opt/zabbix-mcp/venv` | Python virtual environment |
 | `/etc/zabbix-mcp/config.toml` | Server configuration |
 | `/var/log/zabbix-mcp/server.log` | Log file |
-| `/etc/systemd/system/zabbix-mcp-server.service` | Systemd unit |
+| `/etc/systemd/system/zabbix-mcp-server.service` | Systemd unit of the server |
+| `/etc/systemd/system/zabbix-mcp-initmax.service` | The unit the server is enabled through at boot (a name no other package uses); while it is enabled, systemd keeps the alias symlink `zabbix-mcp.service` next to it |
+| `/etc/systemd/system/zabbix-mcp-initmax-recover.path`, `.service` | Start the server again when the `zabbix-mcp-server` package of Zabbix 8.0 is installed, upgraded or removed (its scripts stop the shared unit name) |
 | `/etc/zabbix-mcp/assets/` | Uploaded logos |
 | `/etc/zabbix-mcp/tls/` | TLS certificates and keys |
-| `/etc/logrotate.d/zabbix-mcp-server` | Logrotate config |
+| `/etc/zabbix-mcp/templates/` | Custom report templates |
+| `/etc/zabbix-mcp/state/` | Update-check cache (`version-cache.json`), created on first use |
+| `/etc/logrotate.d/zabbix-mcp` | Logrotate config (`/etc/logrotate.d/zabbix-mcp-server` before v1.42; moved by the next install or update, because that path belongs to the Zabbix 8.0 package of the same name) |
 | `/etc/sudoers.d/zabbix-mcp-server` | Sudoers rule for admin portal restart |
+
+### Data directory
+
+`assets/`, `tls/`, `templates/` and `state/` live in one data directory, decided at every start and logged (`Data directory: ...`). It is `/etc/zabbix-mcp` when `config.toml` lives there or that directory can be written, which is every install made by `deploy/install.sh` and the Docker image. Otherwise it is the directory of `config.toml` (the user-mode install, a server started by hand); once data is kept there it stays there. `ZABBIX_MCP_DATA_DIR=/absolute/path` in the environment overrides both; a value that is relative, is not a directory or cannot be written is ignored with a warning. Under the systemd unit of the installer the directory also has to be listed in `ReadWritePaths=` (the unit lists `/var/log/zabbix-mcp /etc/zabbix-mcp`; add it with `systemctl edit zabbix-mcp-server`), or the service cannot write to it. Paths already stored in `config.toml` (`template_file`, `report_logo`, `tls_cert_file`, `tls_key_file`) are not rewritten when the directory changes.
 
 ---
 
@@ -188,7 +198,7 @@ Available environment variables:
 ```bash
 MCP_HOST=127.0.0.1    # Host interface to bind (default: 127.0.0.1, use 0.0.0.0 for all)
 MCP_PORT=8080          # Port inside container and on host (default: 8080)
-ADMIN_PORT=9090        # Admin portal port (default: 9090)
+ADMIN_PORT=9090        # Admin portal port published by Docker (default: 9090); must equal [admin].port in config.toml
 MCP_AUTH_TOKEN=...     # Bearer token for authentication (optional but recommended)
 ```
 
@@ -302,6 +312,10 @@ Two production paths:
 Client → Caddy/nginx (HTTPS, Let's Encrypt) → MCP Server (HTTP, localhost:8080)
 ```
 
+Set `public_url = "https://mcp.example.com"` (the address clients use) under `[server]`: a server on a local address accepts only requests addressed to `localhost` until `public_url` names the public one, and a proxy that passes the public name on in `Host` (Caddy by default, nginx with `proxy_set_header Host $host`) is otherwise answered `421 Invalid Host header`.
+
+List the proxy in `config.toml`, also when it runs on the same host: `trusted_proxies = ["127.0.0.1"]` under `[server]`. Only a listed proxy is believed when it reports the client's address and the scheme (`X-Forwarded-For`, `X-Forwarded-Proto`); without the line the server does not know who the clients are, and `allowed_hosts` and tokens with `allowed_ips` refuse what the proxy forwards. The proxy has to set or append `X-Forwarded-For` (see [docs/OAUTH.md](docs/OAUTH.md) for nginx, Caddy and Apache).
+
 **B. Native TLS in the MCP server** - one-shot Let's Encrypt automation:
 
 ```bash
@@ -354,7 +368,7 @@ Tokens authenticate MCP clients (Claude, Cursor, etc.) to the server. There are 
 sudo ./deploy/install.sh generate-token claude
 ```
 
-This generates a random token, writes the hash to `config.toml`, and displays the raw token once. Restart the service to apply.
+This generates a random token, writes the hash to `config.toml`, displays the raw token once and applies it to the running server (no restart; since v1.45). One exception: the first token of a server that was started without any authentication. Authentication is built into the endpoint at start, so that server stays open until it is restarted, and the command says so.
 
 **Option B: Admin portal**
 
@@ -400,5 +414,25 @@ Use the token in your MCP client:
 
 | Method | URL | Auth | Purpose |
 |---|---|---|---|
-| HTTP endpoint | `GET /health` | No | Load balancer probes, uptime monitoring |
-| MCP tool | `health_check` | Yes | Full Zabbix connectivity diagnostics |
+| Liveness | `GET /health` | No | `{"status": "ok"}`: load balancer probes, the container health check. Never fails because of Zabbix |
+| Liveness with detail | `GET /health` | MCP token | The same, plus the health of the Zabbix servers the token may use |
+| Readiness | `GET /health/ready` | MCP token (none on a server without authentication) | 200 while a Zabbix server works, 503 when none does; status, kind of failure, response time, last check, last success and API token expiry per server |
+| MCP tool | `health_check` | Yes | A fresh check from inside an MCP session |
+| Admin portal | Dashboard | Portal login | "Zabbix server health" and "Configuration" cards |
+
+The Zabbix servers are checked in the background every `health_check_interval` seconds (default 60). See [Health Check](README.md#health-check) in the README for the fields.
+
+### Usage statistics
+
+The admin portal's **Usage** page shows requests per MCP token and tool (how many, how many failed, how long, a trend, CSV export). The counts are kept in `/var/log/zabbix-mcp/usage/` for 30 days (`usage_retention_days`); `usage_stats = false` switches the counting off. No token value and no request content is stored. See [Usage statistics](README.md#usage-statistics).
+
+### Changing the configuration
+
+A change saved in the admin portal is in effect at once. After editing `config.toml` by hand:
+
+```bash
+sudo ./deploy/install.sh reload            # checks the file, applies it, prints what was applied
+sudo systemctl reload zabbix-mcp-server    # the same without the report
+```
+
+Nothing is restarted and no client is disconnected. The few settings that need a restart (listen address and port, transport, the tool catalog switches, switching TLS or OAuth on or off, the portal port) are named in the answer; see [Changing the configuration without a restart](README.md#changing-the-configuration-without-a-restart).

@@ -19,7 +19,7 @@
 
 These functions are standalone — each receives a ClientManager instance and
 server name, performs its work via Zabbix API calls, and returns a JSON string.
-They are registered as MCP tools directly via FastMCP decorators in server.py.
+They are registered as MCP tools directly via MCPServer decorators in server.py.
 """
 
 from __future__ import annotations
@@ -35,6 +35,8 @@ import http.cookiejar
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from zabbix_mcp.timezones import resolve_zone
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -132,6 +134,19 @@ def graph_render(
             return _error_json(f"width must be between 100 and 4096, got {width}.")
         if not 50 <= height <= 2048:
             return _error_json(f"height must be between 50 and 2048, got {height}.")
+
+        # With [zabbix.<server>].user_token on and a token from the caller,
+        # the picture itself is still fetched with the server's frontend
+        # credentials (chart2.php takes no API token on Zabbix 6.0+), so the
+        # caller's right to see this graph is asked of Zabbix first, under
+        # the caller's own token. Raises when the mode is "required" and the
+        # request has no token.
+        if client_manager.caller_token(server_name) is not None:
+            visible = client_manager.call(
+                server_name, "graph.get", {"graphids": [graphid], "output": ["graphid"]})
+            if not visible:
+                return _error_json(
+                    f"Graph {graphid} does not exist or your Zabbix user has no permission to it.")
 
         # --- Resolve Zabbix frontend URL ---
         srv_config = client_manager.get_server_config(server_name)
@@ -641,6 +656,24 @@ def capacity_forecast(
 # ---------------------------------------------------------------------------
 
 
+# item.get parameters item_threshold_search cannot work with: it needs the item
+# rows themselves, as a list
+ITEM_THRESHOLD_UNSUPPORTED = ("countOutput", "preservekeys", "groupCount")
+
+
+def item_threshold_unsupported(extra_params: Any) -> str | None:
+    """The refusal for an ``extra_params`` key the tool cannot work with."""
+    if not isinstance(extra_params, dict):
+        return None
+    for key in ITEM_THRESHOLD_UNSUPPORTED:
+        if extra_params.get(key):
+            return (
+                f"extra_params '{key}' is not supported by item_threshold_search: it filters "
+                f"a list of items by lastvalue and reports scanned / matched counts itself."
+            )
+    return None
+
+
 def item_threshold_search(
     client_manager: ClientManager,
     server_name: str,
@@ -705,8 +738,22 @@ def item_threshold_search(
         result_limit = kwargs.get("result_limit")
         extra_params: dict[str, Any] = kwargs.get("extra_params") or {}
 
+        # the threshold is applied to a list of item rows
+        unsupported = item_threshold_unsupported(extra_params)
+        if unsupported:
+            return _error_json(unsupported)
+
         # extra_params merged first so explicit arguments take precedence on conflict
         params: dict[str, Any] = dict(extra_params)
+        # a Zabbix switch is on as soon as it is present: webitems=false would
+        # add the web items, so false is left out as the description says
+        # (the get tools do the same in the server)
+        from zabbix_mcp.api.contracts import contract_for, false_means_unset
+        contract = contract_for("item.get")
+        if contract is not None:
+            for name in [k for k, v in params.items()
+                         if isinstance(v, (bool, int)) and not v and false_means_unset(contract, k)]:
+                del params[name]
 
         output = kwargs.get("output") or "itemid,name,key_,lastvalue"
         if output == "count":
@@ -715,7 +762,8 @@ def item_threshold_search(
                 "The tool reports scanned/matched counts separately in its response."
             )
         if output != "extend":
-            fields = [f.strip() for f in output.split(",") if f.strip()]
+            names = output if isinstance(output, list) else str(output).split(",")
+            fields = [str(f).strip() for f in names if str(f).strip()]
             if "lastvalue" not in fields:
                 fields.append("lastvalue")
             params["output"] = fields
@@ -842,9 +890,13 @@ def _filter_active_problems(
     return kept, host_by_trigger
 
 
-def _ts_to_human(ts: Any) -> str:
-    """Render a Zabbix Unix timestamp as 'YYYY-MM-DD HH:MM UTC'."""
+def _ts_to_human(ts: Any, tz: Any = None) -> str:
+    """Render a Zabbix Unix timestamp for a reader: in *tz* as
+    ``YYYY-MM-DDTHH:MM:SS+HH:MM`` when a zone is given (issue #75), else
+    the legacy ``YYYY-MM-DD HH:MM UTC``."""
     try:
+        if tz is not None:
+            return datetime.fromtimestamp(int(ts), tz).isoformat(timespec="seconds")
         return datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     except (ValueError, TypeError, OSError):
         return ""
@@ -864,7 +916,8 @@ def problem_active_get(
     3. Default ``severities = [2, 3, 4, 5]`` - Warning and above only.
 
     Returns each problem augmented with ``host``, ``hostid``, ``time`` (human
-    readable UTC), and ``severity_label``.
+    readable, in the zone resolved for the call - see ``timezones``), and
+    ``severity_label``.
 
     Args:
         client_manager: ClientManager instance.
@@ -910,6 +963,7 @@ def problem_active_get(
         kept, host_map = _filter_active_problems(problems, client_manager, server_name)
 
         enriched = []
+        zone = resolve_zone(client_manager, server_name)
         for p in kept[:limit]:
             tid = str(p.get("objectid", ""))
             sev = str(p.get("severity", "0"))
@@ -923,7 +977,7 @@ def problem_active_get(
                 "severity": sev,
                 "severity_label": _SEVERITY_LABELS.get(sev, sev),
                 "clock": p.get("clock", ""),
-                "time": _ts_to_human(p.get("clock")),
+                "time": _ts_to_human(p.get("clock"), zone),
                 "acknowledged": int(p.get("acknowledged", 0) or 0),
             })
 
@@ -1023,6 +1077,7 @@ def host_status_get(
         kept_problems, host_map = _filter_active_problems(problems_raw, client_manager, server_name)
         active_problems: list[dict[str, Any]] = []
         sev_count = {"warning": 0, "average": 0, "high": 0, "disaster": 0}
+        zone = resolve_zone(client_manager, server_name)
         for p in kept_problems[:25]:
             sev = str(p.get("severity", "0"))
             label = _SEVERITY_LABELS.get(sev, sev)
@@ -1034,7 +1089,7 @@ def host_status_get(
                 "name": p.get("name", ""),
                 "severity": sev,
                 "severity_label": label,
-                "time": _ts_to_human(p.get("clock")),
+                "time": _ts_to_human(p.get("clock"), zone),
                 "acknowledged": int(p.get("acknowledged", 0) or 0),
             })
 
@@ -1060,7 +1115,7 @@ def host_status_get(
                 "key": it.get("key_", ""),
                 "lastvalue": it.get("lastvalue", ""),
                 "units": it.get("units", ""),
-                "lastclock_human": _ts_to_human(it.get("lastclock")),
+                "lastclock_human": _ts_to_human(it.get("lastclock"), zone),
             })
 
         return json.dumps({
@@ -1204,25 +1259,23 @@ def infrastructure_summary_get(
     """
     try:
         top_n = int(kwargs.get("top_n", 5))
-        # Counts via output="count" - one cheap query each.
-        def _count(method: str) -> int:
+        # Counts via countOutput=true - one cheap query each. Zabbix
+        # returns the count as a string ("1753"). Note: output="count"
+        # is NOT a valid API value - Zabbix silently ignores it and
+        # returns a list of ids, which is why issue #54 saw zeros.
+        def _count(method: str, extra: dict | None = None) -> int:
             try:
-                v = client_manager.call(server_name, method, {"output": "count"})
+                params: dict[str, Any] = {"countOutput": True}
+                if extra:
+                    params.update(extra)
+                v = client_manager.call(server_name, method, params)
                 return int(v) if isinstance(v, (int, str)) else 0
             except Exception:
                 return 0
 
         host_count = _count("host.get")
         # Enabled hosts only - status=0 in Zabbix means monitored.
-        # countOutput is faster than fetching the hostid list and len().
-        try:
-            v = client_manager.call(server_name, "host.get", {
-                "output": "count",
-                "filter": {"status": 0},
-            })
-            host_enabled = int(v) if isinstance(v, (int, str)) else 0
-        except Exception:
-            host_enabled = 0
+        host_enabled = _count("host.get", {"filter": {"status": 0}})
         item_count = _count("item.get")
         trigger_count = _count("trigger.get")
         template_count = _count("template.get")

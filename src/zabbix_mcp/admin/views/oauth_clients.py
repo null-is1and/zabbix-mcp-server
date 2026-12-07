@@ -164,8 +164,12 @@ def _scope_catalog(active_scopes: list[str]) -> list[dict]:
     return rows
 
 
-async def oauth_client_detail(request: Request) -> Response:
-    """GET /oauth-clients/<id> -- single registered client."""
+async def oauth_client_detail(request: Request, _resubmit: dict | None = None) -> Response:
+    """GET /oauth-clients/<id> -- single registered client.
+
+    *_resubmit* (from a refused save of one of the two forms): the error and
+    what was submitted, shown in that form in place of the stored values.
+    """
     admin_app = request.app.state.admin_app
     session = admin_app.require_auth(request)
     if not session:
@@ -181,7 +185,7 @@ async def oauth_client_detail(request: Request) -> Response:
 
     active_scopes = (client["scope"] or "").split() or ["*"]
     cfg_oauth = admin_app.config.oauth
-    return admin_app.render("oauth_clients/detail.html", request, {
+    ctx = {
         "active": "oauth-clients",
         "page_title": f"OAuth Client: {client['name']}",
         "client": client,
@@ -190,7 +194,16 @@ async def oauth_client_detail(request: Request) -> Response:
         "default_refresh_ttl": cfg_oauth.refresh_token_ttl_seconds,
         "can_edit": session.role in ("admin", "operator"),
         "can_revoke": session.role in ("admin", "operator"),
-    })
+    }
+    if _resubmit:
+        if "scopes" in _resubmit:
+            ctx["scope_catalog"] = _scope_catalog(_resubmit["scopes"])
+        if "hardening" in _resubmit:
+            ctx["form_hardening"] = _resubmit["hardening"]
+        ctx["resubmitted_form"] = "scope" if "scopes" in _resubmit else "settings"
+        ctx["flash_message"] = _resubmit["message"]
+        ctx["flash_type"] = _resubmit.get("flash_type", "danger")
+    return admin_app.render("oauth_clients/detail.html", request, ctx)
 
 
 async def oauth_client_scope_update(request: Request) -> Response:
@@ -217,11 +230,24 @@ async def oauth_client_scope_update(request: Request) -> Response:
     form = await request.form()
     scopes = [s for s in form.getlist("scope") if s]
     if not scopes:
-        return admin_app.flash_redirect(
-            f"/oauth-clients/{client_id}",
-            "Pick at least one scope (or revoke the client to remove it entirely).",
-            flash_type="warning",
-        )
+        # the page again, with the boxes as they were submitted
+        return await oauth_client_detail(request, {
+            "scopes": [], "flash_type": "warning",
+            "message": "Pick at least one scope (or revoke the client to remove it entirely).",
+        })
+
+    # The same cap as on a static token and on the consent screen: an
+    # operator cannot let a client ask for every scope, or for the user and
+    # administration methods. (What is finally granted is capped again by
+    # the role of whoever signs in, so this was not a way to more rights for
+    # the operator - but it widened what the client could be given later.)
+    from zabbix_mcp.admin.views.tokens import _beyond_role
+    beyond = _beyond_role(session.role, scopes)
+    if beyond:
+        return await oauth_client_detail(request, {
+            "scopes": [str(s) for s in scopes],
+            "message": f"Not saved: your role ({session.role}) cannot hand out {', '.join(beyond)}. Only an admin can.",
+        })
 
     # Mutate the in-memory provider client so the next /authorize from
     # this client uses the new scope. Updating just config.toml without
@@ -288,6 +314,14 @@ async def oauth_client_settings_update(request: Request) -> Response:
 
     form = await request.form()
 
+    # A refused value comes back as the page with the form as it was submitted.
+    async def _invalid(message: str) -> Response:
+        return await oauth_client_detail(request, {"message": message, "hardening": {
+            "allowed_ips": [str(form.get("allowed_ips", "") or "")],
+            "access_token_ttl_seconds": str(form.get("access_token_ttl_seconds", "") or ""),
+            "refresh_token_ttl_seconds": str(form.get("refresh_token_ttl_seconds", "") or ""),
+        }})
+
     # Validate IP allowlist - one CIDR / IP per line, blanks ignored.
     raw_ips = str(form.get("allowed_ips", "") or "").strip()
     allowed_ips: list[str] = []
@@ -300,11 +334,7 @@ async def oauth_client_settings_update(request: Request) -> Response:
             try:
                 ip_network(entry, strict=False)
             except ValueError as exc:
-                return admin_app.flash_redirect(
-                    f"/oauth-clients/{client_id}",
-                    f"Invalid IP / CIDR: '{entry}' ({exc})",
-                    flash_type="danger",
-                )
+                return await _invalid(f"Invalid IP / CIDR: '{entry}' ({exc})")
             allowed_ips.append(entry)
 
     # Validate TTLs - blank means \"use [oauth] default\".
@@ -322,18 +352,10 @@ async def oauth_client_settings_update(request: Request) -> Response:
 
     access_ttl = _ttl("access_token_ttl_seconds", 60, 30 * 24 * 3600)
     if access_ttl == -1:
-        return admin_app.flash_redirect(
-            f"/oauth-clients/{client_id}",
-            "Access-token TTL must be an integer between 60 and 2592000 (30 days).",
-            flash_type="danger",
-        )
+        return await _invalid("Access-token TTL must be an integer between 60 and 2592000 (30 days).")
     refresh_ttl = _ttl("refresh_token_ttl_seconds", 60, 365 * 24 * 3600)
     if refresh_ttl == -1:
-        return admin_app.flash_redirect(
-            f"/oauth-clients/{client_id}",
-            "Refresh-token TTL must be an integer between 60 and 31536000 (365 days).",
-            flash_type="danger",
-        )
+        return await _invalid("Refresh-token TTL must be an integer between 60 and 31536000 (365 days).")
 
     # Apply to live provider so the next /token from this client uses
     # the new bounds without a server restart.
@@ -427,7 +449,8 @@ async def oauth_enable(request: Request) -> Response:
         )
 
     form = await request.form()
-    public_url = str(form.get("public_url", "") or "").strip().rstrip("/")
+    public_url_typed = str(form.get("public_url", "") or "").strip()
+    public_url = public_url_typed.rstrip("/")
     dynamic_reg = "dynamic_registration_enabled" in form
 
     # MUST be HTTPS with a DNS name - OAuth discovery over HTTP fails
@@ -443,7 +466,32 @@ async def oauth_enable(request: Request) -> Response:
             "public_url is required - set it to the externally-reachable URL clients will use to reach this server.",
             flash_type="danger",
         )
-    parsed = urlparse(public_url)
+    # Only scheme://host[:port]: with a path or a query the portal said "OAuth is
+    # switched on" and config.toml then no longer loaded.
+    try:
+        parsed = urlparse(public_url)
+        parsed.port  # noqa: B018 - raises ValueError for a port that is not a number
+    except ValueError as exc:
+        return admin_app.flash_redirect(
+            "/oauth-clients", f"public_url is not a valid URL ({exc}).", flash_type="danger")
+    wrong = None
+    if parsed.scheme not in ("http", "https"):
+        wrong = f"it must start with https:// (got {parsed.scheme or 'no scheme'!r})"
+    elif "@" in parsed.netloc:
+        wrong = "it must not contain a user name or password"
+    elif parsed.path not in ("", "/") or parsed.params:
+        wrong = f"it must not contain a path (got {parsed.path!r})"
+    elif parsed.query or "?" in public_url_typed:
+        wrong = "it must not contain a query (the part after '?')"
+    elif parsed.fragment or "#" in public_url_typed:
+        wrong = "it must not contain a fragment (the part after '#')"
+    if wrong:
+        return admin_app.flash_redirect(
+            "/oauth-clients",
+            f"public_url is not usable: {wrong}. Use only scheme, host and optional port, "
+            f"for example 'https://mcp.example.com' or 'https://mcp.example.com:8080'.",
+            flash_type="danger",
+        )
     if not parsed.hostname:
         return admin_app.flash_redirect(
             "/oauth-clients",
@@ -484,21 +532,36 @@ async def oauth_enable(request: Request) -> Response:
         )
         import tomlkit
         doc = load_config_document(admin_app.config_path)
+        try:
+            old_dump = tomlkit.dumps(doc)
+        except Exception:
+            old_dump = None
 
         # [server].public_url
         srv = doc.get("server")
         if srv is None:
             srv = tomlkit.table()
             doc["server"] = srv
-        srv["public_url"] = public_url
 
         # [oauth].enabled = true (+ optional dynamic_registration_enabled)
         oauth = doc.get("oauth")
         if oauth is None:
             oauth = tomlkit.table()
             doc["oauth"] = oauth
+        srv["public_url"] = public_url
         oauth["enabled"] = True
         oauth["dynamic_registration_enabled"] = dynamic_reg
+
+        # Would the server start from this? Refused only when this save is what
+        # breaks it (the same rule as a save on the Settings page).
+        from zabbix_mcp.admin.config_writer import config_problem
+        problem = config_problem(tomlkit.dumps(doc))
+        if problem and not (old_dump is not None and config_problem(old_dump)):
+            return admin_app.flash_redirect(
+                "/oauth-clients",
+                f"Not saved: the server would not start with these settings. {problem}",
+                flash_type="danger",
+            )
 
         save_config_document(admin_app.config_path, doc)
     except Exception as exc:
@@ -519,11 +582,13 @@ async def oauth_enable(request: Request) -> Response:
     # The provider boots from config at startup, so the change only
     # takes effect after the operator restarts the service. Surface
     # that explicitly instead of pretending it just works.
-    admin_app.restart_needed = True
+    admin_app.apply_config(user=session.user)
     return admin_app.flash_redirect(
         "/oauth-clients",
-        f"OAuth enabled. Restart the server to activate: sudo systemctl restart zabbix-mcp-server (or click the 'Restart needed' badge in the header).",
-        flash_type="success",
+        "OAuth is switched on in config.toml. Its endpoints are built when the server starts: "
+        "restart to activate it (the 'Restart needed' badge in the header, or "
+        "sudo systemctl restart zabbix-mcp-server).",
+        flash_type="warning",
     )
 
 
@@ -549,6 +614,22 @@ async def oauth_client_revoke(request: Request) -> Response:
             flash_type="danger",
         )
 
+    # Count what the client holds BEFORE the config entry goes: saving
+    # config.toml makes the running server reload its clients, and that reload
+    # removes the client with its tokens. Counted afterwards, the message and
+    # the audit row always said "0 access token(s) and 0 refresh token(s)".
+    provider = admin_app.oauth_provider
+    revoked_at = 0
+    revoked_rt = 0
+    if provider is not None:
+        try:
+            revoked_at = sum(1 for at in list(provider._access_tokens.values())
+                             if str(getattr(at, "client_id", "")) == client_id)
+            revoked_rt = sum(1 for rt in list(provider._refresh_tokens.values())
+                             if str(getattr(rt, "client_id", "")) == client_id)
+        except Exception as exc:
+            logger.warning("oauth_clients: could not count the tokens of %s: %s", client_id, exc)
+
     # 1. Drop the config entry so re-registration cannot resurrect it
     #    silently.  remove_config_table is idempotent on missing keys.
     try:
@@ -563,9 +644,8 @@ async def oauth_client_revoke(request: Request) -> Response:
 
     # 2. Forget the client and every token it holds in the live
     #    provider so the next call from that client is rejected.
-    provider = admin_app.oauth_provider
-    revoked_at = 0
-    revoked_rt = 0
+    #    (Usually the reload after the save has done it already; this is for
+    #    a portal whose save is not followed by a reload.)
     if provider is not None:
         try:
             provider._clients.pop(client_id, None)
@@ -573,11 +653,9 @@ async def oauth_client_revoke(request: Request) -> Response:
                 if str(getattr(at, "client_id", "")) == client_id:
                     provider._access_tokens.pop(tok, None)
                     provider._access_to_refresh.pop(tok, None)
-                    revoked_at += 1
             for tok, rt in list(provider._refresh_tokens.items()):
                 if str(getattr(rt, "client_id", "")) == client_id:
                     provider._refresh_tokens.pop(tok, None)
-                    revoked_rt += 1
         except Exception as exc:
             logger.warning("oauth_clients: in-memory revoke partial for %s: %s", client_id, exc)
 

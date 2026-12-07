@@ -70,6 +70,7 @@ from jinja2 import Template
 from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
 
+from zabbix_mcp.config import parse_bool as _parse_bool
 from zabbix_mcp.admin.config_writer import (
     load_config_document,
     TOMLKIT_AVAILABLE,
@@ -146,7 +147,7 @@ def _get_servers(admin_app) -> list[dict]:
             servers.append({
                 "name": name,
                 "url": cfg.get("url", ""),
-                "read_only": cfg.get("read_only", True),
+                "read_only": _parse_bool(cfg.get("read_only"), True) is not False,
             })
     except Exception as exc:
         logger.warning("wizard: failed to load servers from config: %s", exc)
@@ -236,24 +237,27 @@ def _resolve_url_context(
         parsed = urlparse(public_url)
         scheme = parsed.scheme or ("https" if config.server.tls_cert_file else "http")
         port = parsed.port or (443 if scheme == "https" else 80)
-        host = parsed.hostname or config.server.host
+        host = parsed.hostname or (getattr(config, "_runtime_host", None) or config.server.host)
         path = "/sse" if transport == "sse" else "/mcp"
         # Reuse public_url verbatim (preserves any non-default port the
         # operator wrote) instead of re-composing from parts.
         url = f"{public_url}{path}"
         return {
             "scheme": scheme,
-            "raw_host": config.server.host,
+            "raw_host": (getattr(config, "_runtime_host", None) or config.server.host),
             "host": host,
             "port": port,
             "needs_override": False,
             "detected_ips": [],
             "url": url,
+            # scheme://host[:port] without the transport path: the OAuth
+            # endpoints live at the root, not under /mcp
+            "origin": url[: -len(path)],
             "public_url_locked": True,
         }
 
     scheme = "https" if config.server.tls_cert_file else "http"
-    raw_host = config.server.host
+    raw_host = (getattr(config, "_runtime_host", None) or config.server.host)
     port = getattr(config, "_runtime_port", None) or config.server.port
 
     # Pick effective host
@@ -274,6 +278,7 @@ def _resolve_url_context(
         "needs_override": needs_override,
         "detected_ips": detected_ips,
         "url": url,
+        "origin": url.rsplit("/", 1)[0] if url.rsplit("/", 1)[-1] in ("mcp", "sse") else url,
         "public_url_locked": False,
     }
 
@@ -297,10 +302,12 @@ def _render_snippet(
     if auth_mode == "oauth":
         tmpl_str = client_meta.get("oauth_template") or tmpl_str
     try:
+        origin = url.rsplit("/", 1)[0] if url.rsplit("/", 1)[-1] in ("mcp", "sse") else url
         return Template(tmpl_str).render(
             server_key=server_key,
             transport=transport,
             url=url,
+            origin=origin,
             token=token,
         )
     except Exception as exc:
@@ -358,6 +365,11 @@ async def wizard_view(request: Request) -> Response:
     # Step 1: servers
     servers = _get_servers(admin_app)
     selected_server = next((s for s in servers if s["name"] == server_name), None)
+    # Only a configured server name goes into the copy-paste snippet: ?server= is
+    # free text, and the snippet templates put it in unquoted (a shell command for
+    # claude-code, a JSON key for claude-desktop), so a crafted link could hand
+    # the operator a command or a client config of somebody else's making.
+    server_key = server_name if selected_server else "zabbix"
 
     # Step 2: tokens compatible with the selected server
     tokens = _get_compatible_tokens(admin_app, server_name if selected_server else None)
@@ -405,7 +417,8 @@ async def wizard_view(request: Request) -> Response:
     # only" badges in the transport picker - clients connecting to this
     # server will need to use the detected transport unless the operator
     # restarts with a different one.
-    server_transport = (admin_app.config.server.transport or "http").lower()
+    server_transport = (getattr(admin_app.config, "_runtime_transport", None)
+                        or admin_app.config.server.transport or "http").lower()
 
     # Resolve the auth mode for the picked client. A client lists which
     # modes it actually supports (default ["bearer"]); the wizard surfaces
@@ -413,7 +426,9 @@ async def wizard_view(request: Request) -> Response:
     # "oauth" in its auth_modes. The default falls back to bearer so a
     # bookmark from before the OAuth feature still renders correctly.
     client_auth_modes: list[str] = ["bearer"]
-    effective_auth_mode = "bearer"
+    # before a client is chosen the requested mode stands (it used to fall
+    # back to bearer, so picking OAuth in step 2 led to a Bearer step 4)
+    effective_auth_mode = "oauth" if (auth_mode == "oauth" and oauth_enabled) else "bearer"
     auth_mode_choices: list[str] = []
     if selected_client:
         client_auth_modes = list(selected_client.get("auth_modes") or ["bearer"])
@@ -475,7 +490,7 @@ async def wizard_view(request: Request) -> Response:
             snippet_token = "YOUR_TOKEN_HERE"
         snippet = _render_snippet(
             selected_client,
-            server_key=server_name or "zabbix",
+            server_key=server_key,
             transport=effective_transport,
             url=url_ctx.get("url", ""),
             token=snippet_token,
@@ -483,7 +498,7 @@ async def wizard_view(request: Request) -> Response:
         )
         instructions = _render_instructions(
             selected_client,
-            server_key=server_name or "zabbix",
+            server_key=server_key,
             config_path=config_path_display,
             auth_mode=effective_auth_mode,
         )
@@ -496,7 +511,27 @@ async def wizard_view(request: Request) -> Response:
             return_to += f"&client={quote_plus(client_id)}"
 
 
+    # Zabbix servers that take the caller's own Zabbix API token (header
+    # X-Zabbix-Token, [zabbix.<name>].user_token), as the running server has
+    # them now; empty while [server].allow_user_token is off.
+    caller_token_servers: list[dict] = []
+    try:
+        live = admin_app.config
+        if getattr(live.server, "allow_user_token", False):
+            for zname, zcfg in live.zabbix_servers.items():
+                mode = getattr(zcfg, "user_token", "off")
+                if mode in ("allowed", "required"):
+                    caller_token_servers.append({"name": zname, "mode": mode})
+    except Exception:  # noqa: BLE001 - the wizard is shown without the hint
+        caller_token_servers = []
+    if len(caller_token_servers) == 1:
+        caller_token_header = "<your Zabbix API token>"
+    else:
+        caller_token_header = ", ".join(f"{c['name']}=<Zabbix API token for {c['name']}>" for c in caller_token_servers)
+
     return admin_app.render("wizard.html", request, {
+        "caller_token_servers": caller_token_servers,
+        "caller_token_header": caller_token_header,
         "active": "wizard",
         "page_title": "Client MCP Wizard",
         # Step 1 data
