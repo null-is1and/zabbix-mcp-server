@@ -10,6 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: write
   contents: write
   pull-requests: write
 
@@ -36,15 +37,18 @@ jobs:
           echo "behind=$BEHIND" >> "$GITHUB_OUTPUT"
           echo "Behind upstream by $BEHIND commit(s)."
 
-      - name: Merge upstream and open PR
+      - name: Merge upstream and open or refresh the PR
         if: steps.check.outputs.behind != '0'
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          BRANCH="upstream-sync/run-${{ github.run_id }}"
-          git checkout -b "$BRANCH"
+          # One long-lived branch and at most one open PR: each run rebuilds the
+          # branch from main + upstream and force-pushes it, so an unmerged sync PR
+          # is refreshed in place instead of a new one piling up every week.
+          BRANCH="upstream-sync/main"
+          git checkout -B "$BRANCH"
 
           # Attempt a clean merge. If it conflicts, fail loudly so a human resolves
           # the divergence between our local additions and upstream.
@@ -54,15 +58,28 @@ jobs:
             exit 1
           fi
 
-          git push origin "$BRANCH"
-          # --repo is required: this repo is a fork, and `gh pr create` otherwise
-          # resolves the base repo to the parent (initMAX), where --label has no
-          # match and the whole command fails before the PR is opened.
-          gh pr create \
-            --repo "$GITHUB_REPOSITORY" \
-            --base main --head "$BRANCH" \
-            --label upstream-bump \
-            --title "chore: sync ${{ steps.check.outputs.behind }} commit(s) from upstream initMAX/zabbix-mcp-server" \
-            --body "Automated upstream sync. Merges \`initMAX/zabbix-mcp-server:main\` into our fork (behind by ${{ steps.check.outputs.behind }} commit(s)).
+          git push --force origin "$BRANCH"
 
-          **Before merge:** confirm the local additions (Dockerfile, publish.yml, config handling) still apply cleanly and the tool surface the proxy depends on is intact. Merging triggers publish.yml to rebuild and push the image."
+          TITLE="chore: sync ${{ steps.check.outputs.behind }} commit(s) from upstream initMAX/zabbix-mcp-server"
+          BODY="Automated upstream sync. Merges \`initMAX/zabbix-mcp-server:main\` into our fork (behind by ${{ steps.check.outputs.behind }} commit(s)). This PR is refreshed in place by each weekly run until it is merged.
+
+          **Before merge:** check that the Tests workflow passed on this PR and that the tool surface the proxy depends on is intact. Merging triggers publish.yml to rebuild and push the image, and DIUN then redeploys the Zabbix MCP sidecars."
+
+          # --repo is required: this repo is a fork, and gh otherwise resolves the
+          # base repo to the parent (initMAX).
+          EXISTING=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh pr edit "$EXISTING" --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY"
+            echo "Refreshed PR #$EXISTING."
+          else
+            gh pr create \
+              --repo "$GITHUB_REPOSITORY" \
+              --base main --head "$BRANCH" \
+              --label upstream-bump \
+              --title "$TITLE" \
+              --body "$BODY"
+          fi
+
+          # A force-push made with GITHUB_TOKEN does not start other workflows, so
+          # run the tests on the sync PR explicitly.
+          gh workflow run tests.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
