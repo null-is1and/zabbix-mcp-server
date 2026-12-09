@@ -99,6 +99,7 @@ except Exception:
     pass
 
 from zabbix_mcp.config import AppConfig, ZabbixServerConfig
+from zabbix_mcp.secret_mask import guard_secrets
 
 logger = logging.getLogger("zabbix_mcp.client")
 
@@ -249,6 +250,7 @@ class ClientManager:
             raise ValueError("No Zabbix servers configured")
         return default
 
+    @guard_secrets
     def call_with_session(self, server: str, method: str, params: Any, sessionid: str) -> Any:
         """Execute a Zabbix API call authenticated with an arbitrary session id.
 
@@ -316,6 +318,7 @@ class ClientManager:
             })
         return data.get("result")
 
+    @guard_secrets
     def call(self, server: str, method: str, params: Any) -> Any:
         """Execute a Zabbix API call with rate limiting and auto-reconnect.
 
