@@ -2,6 +2,18 @@
 # Zabbix MCP Server
 # Copyright (C) 2026 initMAX s.r.o.
 #
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU Affero General Public License as published by the Free
+# Software Foundation, version 3.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+# FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+# details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+#
 
 """Admin user CRUD views."""
 
@@ -26,6 +38,23 @@ logger = logging.getLogger("zabbix_mcp.admin")
 
 # Cap on a single bulk-delete batch. See views.tokens for rationale.
 BULK_DELETE_MAX = 500
+
+
+def _parse_timezone(raw) -> tuple[str, str | None]:
+    """Coerce the optional ``timezone`` form field (issue #75).
+
+    Returns ``(normalised_name, None)`` for a valid zone, ``("", None)``
+    for an empty field (= no key written) and ``("", error_message)``
+    for an unknown zone. Same shape as the server / token forms.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return "", None
+    from zabbix_mcp.timezones import validate_timezone
+    try:
+        return validate_timezone(text), None
+    except ValueError as exc:
+        return "", f"Time zone is invalid: {exc}"
 
 
 def _get_admin_users(config_path: str) -> dict:
@@ -58,7 +87,7 @@ async def user_create(request: Request) -> Response:
     admin_app = request.app.state.admin_app
     session = admin_app.require_auth(request)
     if not session or session.role != "admin":
-        return RedirectResponse("/users", status_code=303)
+        return admin_app.refuse(session, "/users", "admin")
 
     # Existing usernames for the on-blur duplicate-check on the
     # Username input (base.html _zmcpDupCheck). Reused across every
@@ -75,11 +104,13 @@ async def user_create(request: Request) -> Response:
     username = str(form.get("username", "")).strip().lower()
     password = str(form.get("password", ""))
     role = str(form.get("role", "viewer"))
+    timezone_raw = str(form.get("timezone", "") or "").strip()
 
     form_ctx = {
         "active": "users",
         "form_username": username,
         "form_role": role,
+        "form_timezone": timezone_raw,
         "existing_usernames": existing_usernames,
     }
 
@@ -125,6 +156,16 @@ async def user_create(request: Request) -> Response:
     if role not in ("admin", "operator", "viewer"):
         role = "viewer"
 
+    # Optional zone for the OAuth clients this user authorizes (issue
+    # #75). Empty = no key, so the consent step falls back to the
+    # browser's zone and then the server's.
+    timezone_name, timezone_err = _parse_timezone(timezone_raw)
+    if timezone_err:
+        return admin_app.render("users/create.html", request, {
+            **form_ctx,
+            "error": timezone_err,
+        })
+
     # Check if user exists
     existing = _get_admin_users(admin_app.config_path)
     if username in existing:
@@ -144,12 +185,13 @@ async def user_create(request: Request) -> Response:
         user_table = tomlkit.table()
         user_table["password_hash"] = password_hash
         user_table["role"] = role
+        if timezone_name:
+            user_table["timezone"] = timezone_name
         admin["users"][username] = user_table
         save_config_document(admin_app.config_path, doc)
         logger.info("User '%s' created (role: %s) by %s", username, role, session.user)
         client_ip = request.client.host if request.client else ""
         write_audit("user_create", user=session.user, target_type="user", target_id=username, details={"role": role}, ip=client_ip)
-        admin_app.restart_needed = True
     except Exception as e:
         logger.exception("Failed to create user: %s", e)
         return admin_app.render("users/create.html", request, {
@@ -157,14 +199,14 @@ async def user_create(request: Request) -> Response:
             "error": f"Failed to save: {e}",
         })
 
-    return admin_app.flash_redirect("/users", f"User '{username}' created. Restart required.")
+    return admin_app.flash_redirect("/users", *admin_app.saved_message(f"User '{username}' created.", session.user))
 
 
 async def user_detail(request: Request) -> Response:
     admin_app = request.app.state.admin_app
     session = admin_app.require_auth(request)
     if not session or session.role != "admin":
-        return RedirectResponse("/users", status_code=303)
+        return admin_app.refuse(session, "/users", "admin")
 
     username = request.path_params["username"]
     users = _get_admin_users(admin_app.config_path)
@@ -193,6 +235,8 @@ async def user_detail(request: Request) -> Response:
         current_password = str(form.get("current_password", "")).strip()
         new_role = str(form.get("role", "")).strip()
         current_role = user.get("role", "viewer")
+        timezone_raw = str(form.get("timezone", "") or "").strip()
+        timezone_name, timezone_err = _parse_timezone(timezone_raw)
 
         error = None
 
@@ -231,14 +275,25 @@ async def user_detail(request: Request) -> Response:
         elif new_password and not any(c.isdigit() for c in new_password):
             error = "Password must contain at least one digit."
 
+        if not error and timezone_err:
+            error = timezone_err
+
         if error:
+            if new_password or confirm_password or current_password:
+                # never written back into the page
+                error += " The password you typed was not kept: type it again."
             return admin_app.render("users/create.html", request, {
                 "active": "users",
                 "edit_mode": True,
                 "edit_username": username,
-                "edit_role": user.get("role", "viewer"),
+                # the role that was picked, like every other field; and the
+                # baseline the form was opened with, so the next submit is
+                # still checked against it (the field came back empty)
+                "edit_role": new_role if new_role in ("admin", "operator", "viewer") else user.get("role", "viewer"),
+                "edit_timezone": timezone_raw,
                 "is_self": is_self,
                 "error": error,
+                "config_mtime": submitted_mtime or config_mtime(admin_app.config_path),
             })
 
         try:
@@ -251,12 +306,27 @@ async def user_detail(request: Request) -> Response:
             if new_role in ("admin", "operator", "viewer"):
                 user_section["role"] = new_role
 
+            # every other session of this user ends (a password changed after a compromise,
+            # a demotion); one's own edit keeps one's own session, with what it changed
+            from zabbix_mcp.admin.auth import password_fingerprint as _fingerprint
+            if is_self:
+                session.password_fingerprint = _fingerprint(str(user_section.get("password_hash", "")))
+                session.role = str(user_section.get("role", session.role))
+            admin_app.sessions.destroy_user_sessions(
+                username, keep=request.cookies.get("admin_session") if is_self else None)
+
+            # timezone (issue #75): a value is written, an empty field
+            # removes the key so the file never carries `timezone = ""`.
+            if timezone_name:
+                user_section["timezone"] = timezone_name
+            elif "timezone" in user_section:
+                del user_section["timezone"]
+
             save_config_document(admin_app.config_path, doc)
             logger.info("User '%s' updated by %s", username, session.user)
             client_ip = request.client.host if request.client else ""
             write_audit("user_edit", user=session.user, target_type="user", target_id=username, ip=client_ip)
-            admin_app.restart_needed = True
-            return admin_app.flash_redirect(f"/users/{username}", "User updated. Restart required.")
+            return admin_app.flash_redirect(f"/users/{username}", *admin_app.saved_message("User updated.", session.user))
         except Exception as e:
             logger.error("Failed to update user: %s", e)
             return admin_app.flash_redirect(f"/users/{username}", f"Failed to update: {e}", "danger")
@@ -267,6 +337,7 @@ async def user_detail(request: Request) -> Response:
         "edit_mode": True,
         "edit_username": username,
         "edit_role": user.get("role", "viewer"),
+        "edit_timezone": user.get("timezone", "") or "",
         "is_self": is_self,
         "config_mtime": config_mtime(admin_app.config_path),
     })
@@ -282,7 +353,7 @@ async def user_bulk_delete(request: Request) -> Response:
     admin_app = request.app.state.admin_app
     session = admin_app.require_auth(request)
     if not session or session.role != "admin":
-        return RedirectResponse("/users", status_code=303)
+        return admin_app.refuse(session, "/users", "admin")
 
     form = await request.form()
     ids = [str(s).strip() for s in form.getlist("ids") if str(s).strip()]
@@ -330,11 +401,10 @@ async def user_bulk_delete(request: Request) -> Response:
         for uid in deleted:
             write_audit("user_delete", user=session.user, target_type="user", target_id=uid, ip=client_ip)
         logger.info("Bulk-deleted %d user(s) by %s: %s", len(deleted), session.user, deleted)
-        admin_app.restart_needed = True
-        msg = f"Deleted {len(deleted)} user(s). Restart required."
+        msg = f"Deleted {len(deleted)} user(s)."
         if missing:
             msg += f" Skipped (not found): {', '.join(missing)}."
-        return admin_app.flash_redirect("/users", msg)
+        return admin_app.flash_redirect("/users", *admin_app.saved_message(msg, session.user))
     except Exception as e:
         logger.error("Bulk-delete users failed: %s", e)
         return admin_app.flash_redirect("/users", f"Bulk-delete failed: {e}", "danger")
@@ -344,7 +414,7 @@ async def user_delete(request: Request) -> Response:
     admin_app = request.app.state.admin_app
     session = admin_app.require_auth(request)
     if not session or session.role != "admin":
-        return RedirectResponse("/users", status_code=303)
+        return admin_app.refuse(session, "/users", "admin")
 
     username = request.path_params["username"]
 
@@ -382,8 +452,7 @@ async def user_delete(request: Request) -> Response:
         logger.info("User '%s' deleted by %s", username, session.user)
         client_ip = request.client.host if request.client else ""
         write_audit("user_delete", user=session.user, target_type="user", target_id=username, ip=client_ip)
-        admin_app.restart_needed = True
-        return admin_app.flash_redirect("/users", f"User '{username}' deleted. Restart required.")
+        return admin_app.flash_redirect("/users", *admin_app.saved_message(f"User '{username}' deleted.", session.user))
     except Exception as e:
         logger.error("Failed to delete user: %s", e)
         return admin_app.flash_redirect("/users", f"Failed to delete user: {e}", "danger")

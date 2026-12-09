@@ -2,6 +2,18 @@
 # Zabbix MCP Server
 # Copyright (C) 2026 initMAX s.r.o.
 #
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU Affero General Public License as published by the Free
+# Software Foundation, version 3.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+# FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+# details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+#
 
 """Report template CRUD views with interactive editor."""
 
@@ -21,6 +33,7 @@ from zabbix_mcp.admin.config_writer import (
     save_config_document,
     TOMLKIT_AVAILABLE,
 )
+from zabbix_mcp import paths as _paths
 from zabbix_mcp.reporting.engine import TEMPLATE_DIR, _REPORT_TEMPLATES, REPORTING_AVAILABLE
 
 logger = logging.getLogger("zabbix_mcp.admin")
@@ -28,7 +41,35 @@ logger = logging.getLogger("zabbix_mcp.admin")
 # Cap on a single bulk-delete batch. See views.tokens for rationale.
 BULK_DELETE_MAX = 500
 
-CUSTOM_TEMPLATE_DIR = Path("/etc/zabbix-mcp/templates")
+# Decided at start (zabbix_mcp.paths.configure); read at call time.
+CUSTOM_TEMPLATE_DIR = _paths.templates_dir()
+
+
+def _inside_readable_root(resolved: Path) -> bool:
+    """True when *resolved* (an already resolved path) lies in a directory a
+    template may be read from: the custom template directory in force, the
+    built-in one, and /etc/zabbix-mcp/templates when the data directory is
+    elsewhere and that one exists (entries stored before the move)."""
+    roots = [CUSTOM_TEMPLATE_DIR.resolve(), TEMPLATE_DIR.resolve()]
+    legacy = _paths.legacy_templates_dir(CUSTOM_TEMPLATE_DIR)
+    if legacy is not None:
+        roots.append(legacy)
+    return any(resolved.is_relative_to(root) for root in roots)
+
+def _unsafe(html_content: str) -> list[str]:
+    from zabbix_mcp.admin.template_markup import unsafe_markup
+    return unsafe_markup(html_content)
+
+
+def _template_refusal(html_content: str) -> str | None:
+    """Why *html_content* may not be saved: markup that runs script, or Jinja that does not render."""
+    from zabbix_mcp.admin.template_markup import refusal
+    unsafe = refusal(html_content)
+    if unsafe:
+        return unsafe
+    error = _validate_template_syntax(html_content)
+    return f"Template will not render: {error}" if error else None
+
 
 def _validate_template_syntax(html_content: str) -> str | None:
     """Return a user-facing error string if the template won't render.
@@ -128,6 +169,22 @@ def _get_custom_templates(config_path: str) -> list[dict]:
         return []
 
 
+def _save_refusal(config_path: str, html_content: str, display_name: str, own_id: str | None = None) -> str | None:
+    """Why a template may not be saved as it is: no content, or a display name that is taken."""
+    if not html_content.strip():
+        return "The template is empty. Add some content before saving."
+    wanted = display_name.strip().casefold()
+    if wanted:
+        for other in _get_builtin_templates() + _get_custom_templates(config_path):
+            if other["id"] == own_id and not other["builtin"]:
+                continue
+            if str(other["name"]).strip().casefold() == wanted:
+                kind = "the built-in template" if other["builtin"] else "another template"
+                return (f"The name '{display_name.strip()}' is already used by {kind} "
+                        f"'{other['id']}'. Pick a different display name.")
+    return None
+
+
 async def template_list(request: Request) -> Response:
     admin_app = request.app.state.admin_app
     session = admin_app.require_auth(request)
@@ -149,7 +206,7 @@ async def template_create(request: Request) -> Response:
     admin_app = request.app.state.admin_app
     session = admin_app.require_auth(request)
     if not session or session.role == "viewer":
-        return RedirectResponse("/templates", status_code=303)
+        return admin_app.refuse(session, "/templates", "operator")
 
     if request.method == "GET":
         # Check if duplicating a built-in
@@ -212,12 +269,14 @@ async def template_create(request: Request) -> Response:
     # Validate Jinja syntax before write so we never ship a broken
     # template into the templates directory (and then hit the same
     # error on every preview/PDF attempt).
-    validation_error = _validate_template_syntax(html_content)
+    validation_error = (_save_refusal(admin_app.config_path, html_content, display_name)
+                        or _template_refusal(html_content))
     if validation_error:
         return admin_app.render("report_templates/edit.html", request, {
             "active": "templates",
             "create_mode": True,
-            "error": f"Template will not render: {validation_error}",
+            "unsafe_markup": bool(_unsafe(html_content)),
+            "error": validation_error,
             "initial_content": html_content,
             "initial_name": name,
             "initial_description": description,
@@ -226,9 +285,24 @@ async def template_create(request: Request) -> Response:
 
     # Write HTML to file in writable location
     try:
-        CUSTOM_TEMPLATE_DIR.mkdir(parents=True, exist_ok=True)
+        _paths.ensure_dir(CUSTOM_TEMPLATE_DIR, _paths.SUBDIR_MODES["templates"])
         file_path = CUSTOM_TEMPLATE_DIR / filename
-        file_path.write_text(html_content, encoding="utf-8")
+        # exclusive: no entry of config.toml has this name (checked above), so
+        # a file that is already there is somebody else's and is not replaced
+        with open(file_path, "x", encoding="utf-8") as f:
+            f.write(html_content)
+    except FileExistsError:
+        logger.warning("Template create refused: %s already exists", file_path)
+        return admin_app.render("report_templates/edit.html", request, {
+            "active": "templates",
+            "create_mode": True,
+            "error": (f"Not created: a file {filename} already exists in {CUSTOM_TEMPLATE_DIR} and belongs to "
+                      "no template of this server. Choose another name, or remove that file first."),
+            "initial_content": html_content,
+            "initial_name": name,
+            "initial_description": description,
+            **_ai_template_ctx(admin_app.config),
+        })
     except Exception as e:
         logger.error("Failed to write template file: %s", e)
         return admin_app.render("report_templates/edit.html", request, {
@@ -253,15 +327,30 @@ async def template_create(request: Request) -> Response:
         write_audit("template_create", user=session.user, target_type="template", target_id=safe_name, ip=request.client.host if request.client else "")
     except Exception as e:
         logger.error("Failed to save template config: %s", e)
+        # the file made above belongs to no entry: left behind it would
+        # refuse the next attempt under this name
+        try:
+            file_path.unlink()
+        except OSError:
+            pass
+        return admin_app.render("report_templates/edit.html", request, {
+            "active": "templates",
+            "create_mode": True,
+            "error": f"Not created: config.toml could not be updated ({e.__class__.__name__}: {e}).",
+            "initial_content": html_content,
+            "initial_name": name,
+            "initial_description": description,
+            **_ai_template_ctx(admin_app.config),
+        })
 
-    return RedirectResponse("/templates", status_code=303)
+    return admin_app.flash_redirect("/templates", f"Template '{display_name}' created.", "success")
 
 
 async def template_edit(request: Request) -> Response:
     admin_app = request.app.state.admin_app
     session = admin_app.require_auth(request)
     if not session or session.role == "viewer":
-        return RedirectResponse("/templates", status_code=303)
+        return admin_app.refuse(session, "/templates", "operator")
 
     template_id = request.path_params["template_id"]
 
@@ -276,9 +365,7 @@ async def template_edit(request: Request) -> Response:
 
     # SECURITY: validate path is within allowed directories (prevents path traversal via config)
     resolved = file_path.resolve()
-    _custom_dir = CUSTOM_TEMPLATE_DIR.resolve()
-    _tmpl_dir = TEMPLATE_DIR.resolve()
-    if not (resolved.is_relative_to(_custom_dir) or resolved.is_relative_to(_tmpl_dir)):
+    if not _inside_readable_root(resolved):
         logger.warning("Template path outside allowed directory: %s", resolved)
         return RedirectResponse("/templates", status_code=303)
 
@@ -290,28 +377,59 @@ async def template_edit(request: Request) -> Response:
         description = str(form.get("description", "")).strip()
         html_content = str(form.get("html_content", ""))
 
-        # Validate Jinja syntax before overwriting the saved file so a
-        # typo never replaces a working template with a broken one.
-        validation_error = _validate_template_syntax(html_content)
-        if validation_error:
+        def _again(error: str) -> Response:
+            """The editor again, with what was typed and why it was not saved.
+            The template is passed as ``template``: the page reads that name
+            (it used to get ``t``, which the page overwrites, and came back
+            as an empty "New Template" that would have created a second one)."""
             return admin_app.render("report_templates/edit.html", request, {
                 "active": "templates",
-                "t": {
-                    "id": template_id,
-                    "name": display_name or tmpl["name"],
-                    "description": description,
-                },
-                "error": f"Template will not render: {validation_error}",
+                "template": {**tmpl, "name": display_name or tmpl["name"], "description": description},
+                "template_id": template_id,
+                "unsafe_markup": bool(_unsafe(html_content)),
+                "error": error,
                 "initial_content": html_content,
                 **_ai_template_ctx(admin_app.config),
             })
 
+        # Validate Jinja syntax before overwriting the saved file so a
+        # typo never replaces a working template with a broken one.
+        # the name is checked when it changes: a template that already shares
+        # its name with another one can still be edited
+        renamed = display_name if display_name.casefold() != str(tmpl["name"]).strip().casefold() else ""
+        validation_error = (_save_refusal(admin_app.config_path, html_content, renamed, template_id)
+                            or _template_refusal(html_content))
+        if validation_error:
+            return _again(validation_error)
+
+        # A template kept in /etc/zabbix-mcp/templates while the data
+        # directory is elsewhere is read from there and never written: the
+        # edit is saved as a new file in the directory in force and the
+        # config entry is pointed at it.
+        moved_to: Path | None = None
+        legacy_root = _paths.legacy_templates_dir(CUSTOM_TEMPLATE_DIR)
+        if (legacy_root is not None and resolved.is_relative_to(legacy_root)
+                and not resolved.is_relative_to(CUSTOM_TEMPLATE_DIR.resolve())):
+            moved_to = CUSTOM_TEMPLATE_DIR / resolved.name
+            if moved_to.exists() or moved_to.is_symlink():
+                return _again(
+                    f"Not saved: this template is kept in {legacy_root}, which the portal does not write to, "
+                    f"and its copy cannot be made because {moved_to} already exists. "
+                    "Remove or rename that file, then save again.")
+
         # Update file
         try:
-            file_path.parent.mkdir(parents=True, exist_ok=True)
-            file_path.write_text(html_content, encoding="utf-8")
+            if moved_to is not None:
+                _paths.ensure_dir(CUSTOM_TEMPLATE_DIR, _paths.SUBDIR_MODES["templates"])
+                with open(moved_to, "x", encoding="utf-8") as f:
+                    f.write(html_content)
+            else:
+                file_path.parent.mkdir(parents=True, exist_ok=True)
+                file_path.write_text(html_content, encoding="utf-8")
         except Exception as e:
             logger.error("Failed to write template file: %s", e)
+            # it was logged and the page came back as if saved
+            return _again(f"Not saved: the template file could not be written ({e.__class__.__name__}: {e}).")
 
         # Update config
         try:
@@ -322,22 +440,56 @@ async def template_edit(request: Request) -> Response:
                     templates[template_id]["display_name"] = display_name
                 if description is not None:
                     templates[template_id]["description"] = description
+                if moved_to is not None:
+                    templates[template_id]["template_file"] = str(moved_to)
                 save_config_document(admin_app.config_path, doc)
+            elif moved_to is not None:
+                raise KeyError(f"[report_templates.{template_id}] is no longer in config.toml")
             logger.info("Report template '%s' updated by %s", template_id, session.user)
             from zabbix_mcp.admin.audit_writer import write_audit
             write_audit("template_edit", user=session.user, target_type="template", target_id=template_id, ip=request.client.host if request.client else "")
         except Exception as e:
             logger.error("Failed to update template config: %s", e)
+            if moved_to is not None:
+                # the entry still names the old file: the copy would be an
+                # orphan that refuses the next save
+                try:
+                    moved_to.unlink()
+                except OSError:
+                    pass
+                return _again(f"Not saved: config.toml could not be updated ({e.__class__.__name__}: {e}).")
+            return admin_app.flash_redirect(
+                f"/templates/{template_id}",
+                f"The template text was saved, but its name and description were not: config.toml could not be updated ({e.__class__.__name__}: {e}).",
+                "warning")
 
-        return RedirectResponse(f"/templates/{template_id}", status_code=303)
+        if moved_to is not None:
+            return admin_app.flash_redirect(
+                f"/templates/{template_id}",
+                f"Template saved as {moved_to}: it was kept in {legacy_root}, which the portal does not write to. "
+                "config.toml now points at the new file; the old one is left as it was.", "success")
+        return admin_app.flash_redirect(f"/templates/{template_id}", "Template saved.", "success")
 
     return admin_app.render("report_templates/edit.html", request, {
         "active": "templates",
         "template": tmpl,
         "template_id": template_id,
         "initial_content": content,
+        # a template saved before 1.42.2 with markup that runs script: shown as source only
+        "unsafe_markup": bool(_unsafe(content)),
         **_ai_template_ctx(admin_app.config),
     })
+
+
+# A rendered template is somebody's HTML. It is shown sandboxed: no script runs and
+# the page has no origin of its own, so it cannot act with the session of whoever
+# opens it (a template with <script> written by an operator, opened by an admin).
+_PREVIEW_CSP = "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:"
+
+
+def _preview_response(content: str, status_code: int = 200) -> HTMLResponse:
+    return HTMLResponse(content, status_code=status_code,
+                        headers={"Content-Security-Policy": _PREVIEW_CSP, "X-Frame-Options": "SAMEORIGIN"})
 
 
 async def template_preview(request: Request) -> Response:
@@ -345,7 +497,12 @@ async def template_preview(request: Request) -> Response:
     admin_app = request.app.state.admin_app
     session = admin_app.require_auth(request)
     if not session or session.role == "viewer":
-        return HTMLResponse("Unauthorized", status_code=401)
+        return _preview_response(
+            "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><title>Preview not available</title></head>"
+            "<body style='font-family:system-ui,sans-serif;padding:24px;'><p>"
+            + ("A preview needs an operator or admin account." if session else
+               "Your session ended. Sign in again in the portal and reopen the preview.")
+            + "</p></body></html>", status_code=401)
 
     html_content = ""
     if request.method == "POST":
@@ -370,13 +527,13 @@ async def template_preview(request: Request) -> Response:
                 file_path = Path(tmpl_file) if tmpl_file.startswith("/") else TEMPLATE_DIR / tmpl_file
                 # SECURITY: validate path is within allowed directories
                 resolved = file_path.resolve()
-                if not (resolved.is_relative_to(CUSTOM_TEMPLATE_DIR.resolve()) or resolved.is_relative_to(TEMPLATE_DIR.resolve())):
+                if not _inside_readable_root(resolved):
                     logger.warning("Template preview path outside allowed directory: %s", resolved)
                 elif file_path.exists():
                     html_content = file_path.read_text(encoding="utf-8")
 
     if not html_content:
-        return HTMLResponse("<p>No content to preview.</p>")
+        return _preview_response("<p>No content to preview.</p>")
 
     # Render with sample context
     try:
@@ -403,21 +560,14 @@ async def template_preview(request: Request) -> Response:
         logo_fallback = None
         configured_logo = getattr(admin_app.config.server, "report_logo", None)
         if configured_logo:
-            configured_path = Path(configured_logo)
-            if configured_path.is_file() and not configured_path.is_symlink():
-                try:
-                    logo_data = configured_path.read_bytes()
-                    ext = configured_path.suffix.lower()
-                    mime = {
-                        ".svg": "image/svg+xml",
-                        ".png": "image/png",
-                        ".jpg": "image/jpeg",
-                        ".jpeg": "image/jpeg",
-                    }.get(ext, "application/octet-stream")
-                    logo_b64 = base64.b64encode(logo_data).decode("ascii")
-                    logo_fallback = f"data:{mime};base64,{logo_b64}"
-                except OSError as exc:
-                    logger.warning("Preview logo read failed for %s: %s", configured_path, exc)
+            # the same reader as the reports: an image file only (PNG, JPG, SVG), no
+            # symbolic link. The path once came from a form field, and any file the
+            # service could read ended up in the page.
+            from zabbix_mcp.reporting.engine import _read_logo_as_base64
+            try:
+                logo_fallback = _read_logo_as_base64(configured_logo)
+            except OSError as exc:
+                logger.warning("Preview logo read failed for %s: %s", configured_logo, exc)
         if logo_fallback is None:
             logo_path = Path(__file__).parent.parent / "static" / "logo-horizontal-dark.svg"
             if logo_path.exists():
@@ -512,16 +662,16 @@ async def template_preview(request: Request) -> Response:
                 {"host": "host-03", "statuses": {d: True for d in sample_days}},
             ],
         )
-        return HTMLResponse(rendered)
+        return _preview_response(rendered)
     except Exception as e:
         import html as _html
         # Full HTML document so the preview iframe renders the error
         # in a readable card instead of a bare paragraph on white.
         err_msg = _html.escape(str(e))
         err_type = _html.escape(e.__class__.__name__)
-        return HTMLResponse(
-            "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-            "<style>body{font-family:system-ui,Segoe UI,sans-serif;background:#fafafa;"
+        return _preview_response(
+            "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><title>Preview failed</title>"
+            "<style>body{font-family:system-ui,Segoe UI,sans-serif;background:#fafafa;overflow-wrap:anywhere;"
             "color:#222;padding:24px;margin:0;}"
             ".card{max-width:720px;margin:40px auto;padding:20px 24px;"
             "background:#fff;border:1px solid #e0e0e0;border-radius:8px;"
@@ -630,6 +780,17 @@ async def template_generate(request: Request) -> Response:
             status_code=500,
         )
 
+    unsafe = _unsafe(result.html)
+    if unsafe:
+        logger.warning("AI template generation returned markup that runs script (%s); not handed to the editor",
+                       ", ".join(unsafe))
+        return JSONResponse(
+            {"error": "unsafe_markup",
+             "message": "The generated template contains markup that runs script (" + ", ".join(unsafe)
+                        + "). Nothing was put into the editor; generate it again."},
+            status_code=502,
+        )
+
     # Audit the fact of generation + request length + token cost, but
     # NOT the request text (may contain NDA'd data) or the response
     # (potentially dozens of KB of HTML).
@@ -667,7 +828,7 @@ async def template_delete(request: Request) -> Response:
     admin_app = request.app.state.admin_app
     session = admin_app.require_auth(request)
     if not session or session.role != "admin":
-        return RedirectResponse("/templates", status_code=303)
+        return admin_app.refuse(session, "/templates", "admin")
 
     template_id = request.path_params["template_id"]
 
@@ -696,8 +857,7 @@ async def template_delete(request: Request) -> Response:
             logger.info("Report template '%s' deleted by %s", template_id, session.user)
             from zabbix_mcp.admin.audit_writer import write_audit
             write_audit("template_delete", user=session.user, target_type="template", target_id=template_id, ip=request.client.host if request.client else "")
-            admin_app.restart_needed = True
-            return admin_app.flash_redirect("/templates", f"Template '{template_id}' deleted. Restart required.")
+            return admin_app.flash_redirect("/templates", *admin_app.saved_message(f"Template '{template_id}' deleted.", session.user))
         except Exception as e:
             logger.error("Failed to delete template: %s", e)
             return admin_app.flash_redirect("/templates", f"Failed to delete template: {e}", "danger")
@@ -716,7 +876,7 @@ async def template_bulk_delete(request: Request) -> Response:
     admin_app = request.app.state.admin_app
     session = admin_app.require_auth(request)
     if not session or session.role != "admin":
-        return RedirectResponse("/templates", status_code=303)
+        return admin_app.refuse(session, "/templates", "admin")
 
     form = await request.form()
     ids = [str(s).strip() for s in form.getlist("ids") if str(s).strip()]
@@ -768,12 +928,11 @@ async def template_bulk_delete(request: Request) -> Response:
             else:
                 missing.append(tid)
         save_config_document(admin_app.config_path, doc)
-        admin_app.restart_needed = True
-        msg = f"Deleted {len(deleted)} template(s). Restart required."
+        msg = f"Deleted {len(deleted)} template(s)."
         if missing:
             msg += f" Skipped (not found / failed): {', '.join(missing)}."
         logger.info("Bulk-deleted %d template(s) by %s: %s", len(deleted), session.user, deleted)
-        return admin_app.flash_redirect("/templates", msg)
+        return admin_app.flash_redirect("/templates", *admin_app.saved_message(msg, session.user))
     except Exception as e:
         logger.error("Bulk-delete templates failed: %s", e)
         return admin_app.flash_redirect("/templates", f"Bulk-delete failed: {e}", "danger")
