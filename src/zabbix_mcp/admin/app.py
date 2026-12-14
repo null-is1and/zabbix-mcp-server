@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from starlette.applications import Starlette
-from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Mount, Route
@@ -145,7 +144,7 @@ class _BodyLimitMiddleware:
                         await self._refuse(send)
                         return
                 except ValueError:
-                    pass
+                    pass  # not a number: the body itself is counted below
         chunks: list[Any] = []
         size = 0
         trailing = None
@@ -315,7 +314,7 @@ def _csrf_expired_page(headers: dict) -> str:
                 and (not referer.netloc or referer.netloc == host)):
             back = path
     except ValueError:
-        pass
+        pass  # an unparseable Referer: the link goes back to the start page
     return (
         '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
@@ -560,11 +559,12 @@ class AdminApp:
                 from zabbix_mcp.admin.config_writer import load_config_document, TOMLKIT_AVAILABLE
                 if TOMLKIT_AVAILABLE:
                     doc = load_config_document(self.config_path)
-                    update_check_enabled = bool(
-                        doc.get("admin", {}).get("update_check_enabled", True)
-                    )
+                    # a quoted "false" is off too, as for every other switch
+                    from zabbix_mcp.config import parse_bool
+                    update_check_enabled = parse_bool(
+                        doc.get("admin", {}).get("update_check_enabled", True), True) is not False
             except Exception:
-                pass
+                logger.debug("Update check: [admin].update_check_enabled could not be read; it stays on", exc_info=True)
             get_checker().start(enabled=update_check_enabled)
         except Exception as exc:
             logger.debug("Update checker not started: %s", exc)
@@ -678,7 +678,9 @@ class AdminApp:
         if "admin.update_check_enabled" in changed:
             try:
                 from zabbix_mcp.admin.update_check import get_checker
-                enabled = bool(((info.get("raw") or {}).get("admin") or {}).get("update_check_enabled", True))
+                from zabbix_mcp.config import parse_bool
+                enabled = parse_bool(((info.get("raw") or {}).get("admin") or {}).get("update_check_enabled", True),
+                                     True) is not False
                 get_checker().start(enabled=enabled)
             except Exception:
                 logger.debug("Update checker not switched", exc_info=True)
@@ -704,9 +706,12 @@ class AdminApp:
         from zabbix_mcp.admin.views.audit import audit_view, audit_export
         from zabbix_mcp.admin.views.wizard import wizard_view
         from zabbix_mcp.admin.views.usage import usage_api, usage_export, usage_view
+        from zabbix_mcp.admin.views.charts import (
+            chart_delete, chart_expire, chart_image, chart_keep, charts_delete_many, charts_view,
+        )
         from zabbix_mcp.admin.views.oauth_clients import (
             oauth_clients_list, oauth_client_detail, oauth_client_revoke,
-            oauth_client_scope_update, oauth_client_settings_update, oauth_enable,
+            oauth_client_scope_update, oauth_client_settings_update, oauth_disable, oauth_enable, oauth_keep_on,
         )
 
         routes = [
@@ -755,10 +760,18 @@ class AdminApp:
             Route("/settings/upload/tls_cert", upload_tls_cert, methods=["POST"]),
             Route("/settings/upload/tls_key", upload_tls_key, methods=["POST"]),
             Route("/settings/{section}", settings_update, methods=["POST"]),
+            Route("/charts", charts_view, methods=["GET"]),
+            Route("/charts/delete-many", charts_delete_many, methods=["POST"]),
+            Route("/charts/{chart_id}/image", chart_image, methods=["GET"]),
+            Route("/charts/{chart_id}/delete", chart_delete, methods=["POST"]),
+            Route("/charts/{chart_id}/keep", chart_keep, methods=["POST"]),
+            Route("/charts/{chart_id}/expire", chart_expire, methods=["POST"]),
             Route("/audit", audit_view),
             Route("/audit/export", audit_export),
             Route("/oauth-clients", oauth_clients_list, methods=["GET"]),
             Route("/oauth-clients/enable", oauth_enable, methods=["POST"]),
+            Route("/oauth-clients/disable", oauth_disable, methods=["POST"]),
+            Route("/oauth-clients/keep-on", oauth_keep_on, methods=["POST"]),
             Route("/oauth-clients/{client_id}", oauth_client_detail, methods=["GET"]),
             Route("/oauth-clients/{client_id}/scope", oauth_client_scope_update, methods=["POST"]),
             Route("/oauth-clients/{client_id}/settings", oauth_client_settings_update, methods=["POST"]),
@@ -1086,7 +1099,7 @@ class AdminApp:
             for name, reason in self.client_manager.skipped_servers.items():
                 results[name] = {"status": "config_error", "error": reason[:300]}
         except Exception:
-            pass
+            pass  # best effort: the status of the loaded servers is returned either way
         return JSONResponse(results)
 
     async def _check_updates(self, request: Request) -> Response:
@@ -1154,11 +1167,16 @@ class AdminApp:
                     users_section = admin_section.get("users", {})
                     admin_users = {k: dict(v) for k, v in users_section.items()}
                 except Exception:
-                    pass
+                    logger.debug("Login: [admin.users] could not be read from the config file", exc_info=True)
 
         user_data = admin_users.get(username)
         from zabbix_mcp.admin.auth import verify_password_timed
-        if not verify_password_timed(password, (user_data or {}).get("password_hash") or None) or not user_data:
+        from zabbix_mcp.config import user_disabled
+        # A disabled user is refused here, with the same words as a wrong
+        # password: the session check would end the session on the next
+        # request anyway, after a "login_success" row that was not one.
+        if (not verify_password_timed(password, (user_data or {}).get("password_hash") or None)
+                or not user_data or user_disabled(user_data)):
             self.rate_limiter.record_attempt(client_ip)
             logger.warning("Failed login attempt for user '%s' from %s", username, client_ip)
             write_audit("login_failure", user=username, ip=client_ip)
@@ -1191,7 +1209,7 @@ class AdminApp:
             from zabbix_mcp.admin.update_check import get_checker
             get_checker().trigger_async()
         except Exception:
-            pass
+            pass  # the update check is optional and must never fail a login
 
         response = RedirectResponse("/", status_code=303)
         # Defense-in-depth: SameSite=Strict blocks most CSRF. The

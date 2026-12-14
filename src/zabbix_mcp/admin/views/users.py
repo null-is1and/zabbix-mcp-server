@@ -26,10 +26,9 @@ from starlette.responses import RedirectResponse, Response
 
 from zabbix_mcp.admin.audit_writer import write_audit
 from zabbix_mcp.admin.auth import hash_password, verify_password
+from zabbix_mcp.config import user_disabled
 from zabbix_mcp.admin.config_writer import (
-    add_config_table,
     load_config_document,
-    remove_config_table,
     save_config_document,
     TOMLKIT_AVAILABLE,
 )
@@ -70,6 +69,13 @@ def _get_admin_users(config_path: str) -> dict:
         return {}
 
 
+def _enabled_admins(users: dict) -> set[str]:
+    """The admins that can sign in. A disabled one does not count as "an
+    admin remains": nobody could use the portal through it."""
+    return {name for name, data in users.items()
+            if data.get("role") == "admin" and not user_disabled(data)}
+
+
 async def user_list(request: Request) -> Response:
     admin_app = request.app.state.admin_app
     session = admin_app.require_auth(request)
@@ -80,6 +86,9 @@ async def user_list(request: Request) -> Response:
     return admin_app.render("users/list.html", request, {
         "active": "users",
         "users": users,
+        # as the sign-in reads it: the badge went by the raw value, so
+        # disabled = "false" showed it and disabled = "" did not
+        "disabled_users": {name for name, data in users.items() if user_disabled(data)},
     })
 
 
@@ -212,7 +221,7 @@ async def user_detail(request: Request) -> Response:
     users = _get_admin_users(admin_app.config_path)
     user = users.get(username)
     if not user:
-        return RedirectResponse("/users", status_code=303)
+        return admin_app.flash_redirect("/users", "That user does not exist (any more). These are the users there are.", "warning")
 
     is_self = (username == session.user)
 
@@ -230,11 +239,14 @@ async def user_detail(request: Request) -> Response:
                 "danger",
             )
 
-        new_password = str(form.get("password", "")).strip()
-        confirm_password = str(form.get("confirm_password", "")).strip()
-        current_password = str(form.get("current_password", "")).strip()
+        # As typed, like on create and at login: a password may begin or end
+        # with a space.
+        new_password = str(form.get("password", ""))
+        confirm_password = str(form.get("confirm_password", ""))
+        current_password = str(form.get("current_password", ""))
         new_role = str(form.get("role", "")).strip()
         current_role = user.get("role", "viewer")
+        disable = str(form.get("disabled", "") or "") == "on"
         timezone_raw = str(form.get("timezone", "") or "").strip()
         timezone_name, timezone_err = _parse_timezone(timezone_raw)
 
@@ -251,11 +263,19 @@ async def user_detail(request: Request) -> Response:
         # The last remaining admin must stay an admin so the operator
         # can always recover. Pair check with the self-delete guard
         # below.
+        others = _enabled_admins(_get_admin_users(admin_app.config_path)) - {username}
+        was_usable_admin = current_role == "admin" and not user_disabled(user)
         if not error and current_role == "admin" and new_role and new_role != "admin":
-            existing_users = _get_admin_users(admin_app.config_path)
-            admin_count = sum(1 for u in existing_users.values() if u.get("role") == "admin")
-            if admin_count <= 1:
+            if was_usable_admin and not others:
                 error = "At least one admin account must remain. Promote another user to admin before demoting this one."
+
+        # Disabling: the account stays, with its role and password, and
+        # cannot sign in. Not oneself, and not the last admin that can.
+        if not error and disable and not user_disabled(user):
+            if is_self:
+                error = "You cannot disable your own account. Ask another admin to do it."
+            elif was_usable_admin and not others:
+                error = "At least one admin account that can sign in must remain. Promote another user to admin before disabling this one."
 
         # If changing own password, require current password
         if is_self and new_password and not error:
@@ -291,6 +311,7 @@ async def user_detail(request: Request) -> Response:
                 # still checked against it (the field came back empty)
                 "edit_role": new_role if new_role in ("admin", "operator", "viewer") else user.get("role", "viewer"),
                 "edit_timezone": timezone_raw,
+                "edit_disabled": disable,
                 "is_self": is_self,
                 "error": error,
                 "config_mtime": submitted_mtime or config_mtime(admin_app.config_path),
@@ -305,6 +326,13 @@ async def user_detail(request: Request) -> Response:
 
             if new_role in ("admin", "operator", "viewer"):
                 user_section["role"] = new_role
+
+            # written only when set, so the file never carries `disabled = false`
+            was_disabled = user_disabled(user)
+            if disable and not is_self:
+                user_section["disabled"] = True
+            elif "disabled" in user_section:
+                del user_section["disabled"]
 
             # every other session of this user ends (a password changed after a compromise,
             # a demotion); one's own edit keeps one's own session, with what it changed
@@ -325,7 +353,10 @@ async def user_detail(request: Request) -> Response:
             save_config_document(admin_app.config_path, doc)
             logger.info("User '%s' updated by %s", username, session.user)
             client_ip = request.client.host if request.client else ""
-            write_audit("user_edit", user=session.user, target_type="user", target_id=username, ip=client_ip)
+            _now_disabled = bool(disable and not is_self)
+            write_audit("user_edit", user=session.user, target_type="user", target_id=username,
+                        details=({"disabled": _now_disabled} if _now_disabled != was_disabled else None),
+                        ip=client_ip)
             return admin_app.flash_redirect(f"/users/{username}", *admin_app.saved_message("User updated.", session.user))
         except Exception as e:
             logger.error("Failed to update user: %s", e)
@@ -338,6 +369,7 @@ async def user_detail(request: Request) -> Response:
         "edit_username": username,
         "edit_role": user.get("role", "viewer"),
         "edit_timezone": user.get("timezone", "") or "",
+        "edit_disabled": user_disabled(user),
         "is_self": is_self,
         "config_mtime": config_mtime(admin_app.config_path),
     })
@@ -379,7 +411,7 @@ async def user_bulk_delete(request: Request) -> Response:
         # Last-admin protection - reject the whole batch if it would
         # remove every remaining admin. Counting from `users` (config
         # snapshot) before we touch it.
-        all_admins = {u for u, d in users.items() if d.get("role") == "admin"}
+        all_admins = _enabled_admins({u: dict(d) for u, d in users.items()})
         targeted_admins = all_admins.intersection(ids)
         remaining_admins = all_admins - targeted_admins
         if all_admins and not remaining_admins:
@@ -439,9 +471,8 @@ async def user_delete(request: Request) -> Response:
         # out of the portal with no recovery short of editing
         # config.toml on disk.
         target_role = users[username].get("role", "viewer")
-        if target_role == "admin":
-            admin_count = sum(1 for u in users.values() if u.get("role") == "admin")
-            if admin_count <= 1:
+        if target_role == "admin" and not user_disabled(users[username]):
+            if not (_enabled_admins({u: dict(d) for u, d in users.items()}) - {username}):
                 return admin_app.flash_redirect(
                     "/users",
                     "Cannot delete the last admin account. Promote another user to admin first.",
@@ -456,5 +487,3 @@ async def user_delete(request: Request) -> Response:
     except Exception as e:
         logger.error("Failed to delete user: %s", e)
         return admin_app.flash_redirect("/users", f"Failed to delete user: {e}", "danger")
-
-    return RedirectResponse("/users", status_code=303)

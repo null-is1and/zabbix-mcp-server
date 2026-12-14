@@ -1,0 +1,64 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.initMAX/zabbix-mcp-server",
+  "title": "Zabbix MCP Server by initMAX",
+  "description": "The complete Zabbix API as MCP tools: 250+ tools, Zabbix 5.0 to 8.0, self-hosted, OAuth 2.1",
+  "version": "1.50",
+  "websiteUrl": "https://github.com/initMAX/zabbix-mcp-server/blob/main/INSTALL.md",
+  "repository": {
+    "url": "https://github.com/initMAX/zabbix-mcp-server",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/initmax/zabbix-mcp-server:1.50",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "ZABBIX_URL",
+          "description": "Address of your Zabbix frontend, for example https://zabbix.example.com",
+          "isRequired": true
+        },
+        {
+          "name": "ZABBIX_API_TOKEN",
+          "description": "API token of the Zabbix user the server works as (Zabbix: Users - API tokens)",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "ZABBIX_READ_ONLY",
+          "description": "true: the assistant can only read from Zabbix. false: it can also create, change and delete",
+          "default": "true",
+          "choices": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "ZABBIX_VERIFY_SSL",
+          "description": "Set to false only for a self-signed certificate of your Zabbix",
+          "default": "true",
+          "choices": [
+            "true",
+            "false"
+          ]
+        }
+      ],
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--config",
+          "value": "/etc/zabbix-mcp/config.toml"
+        },
+        {
+          "type": "named",
+          "name": "--transport",
+          "value": "stdio"
+        }
+      ]
+    }
+  ]
+}

@@ -104,13 +104,20 @@ SETTINGS: dict[str, tuple[str, str, str]] = {
     "server.health_check_timeout": (LIVE, "Health check timeout", ""),
     "server.usage_stats": (LIVE, "Usage statistics", ""),
     "server.allow_user_token": (LIVE, "Caller's Zabbix token", ""),
+    "server.mask_secrets": (LIVE, "Mask secrets in answers", ""),
     "server.audit_tool_calls": (LIVE, "Tool calls in the audit log", ""),
+    "server.problem_min_severity": (LIVE, "Default problem severity", ""),
     "server.usage_retention_days": (LIVE, "Usage statistics retention", ""),
     # [reporting]
     "reporting.output_dir": (LIVE, "Report output directory", ""),
     "reporting.link_ttl": (LIVE, "Report link lifetime", ""),
     "reporting.link_max_reports": (LIVE, "Reports kept for download", ""),
     "reporting.download_urls": (LIVE, "Report download links", ""),
+    # [charts]
+    "charts.links": (LIVE, "Chart links", ""),
+    "charts.link_ttl": (LIVE, "Chart link lifetime", ""),
+    "charts.max_charts": (LIVE, "Charts kept", ""),
+    "charts.default_output": (LIVE, "Default chart output", ""),
     # [reporting.email]
     "reporting.email.enabled": (LIVE, "Report e-mail", ""),
     "reporting.email.smtp_host": (LIVE, "SMTP host", ""),
@@ -257,10 +264,11 @@ def _admin_values(raw: dict) -> dict[str, Any]:
         enabled = bool(admin_enabled(section))
     except Exception:  # noqa: BLE001
         enabled = bool(section.get("enabled", False))
+    from zabbix_mcp.config import parse_bool as _parse_bool
     return {
         "admin.enabled": enabled,
         "admin.port": section.get("port", 9090),
-        "admin.update_check_enabled": bool(section.get("update_check_enabled", True)),
+        "admin.update_check_enabled": _parse_bool(section.get("update_check_enabled", True), True) is not False,
     }
 
 
@@ -298,6 +306,7 @@ class ConfigReloader:
             "server": copy.deepcopy(config.server),
             "reporting": copy.deepcopy(config.reporting),
             "reporting.email": copy.deepcopy(config.reporting.email),
+            "charts": copy.deepcopy(config.charts),
             "admin.ai": copy.deepcopy(config.admin_ai),
             "oauth": copy.deepcopy(config.oauth),
         }
@@ -471,6 +480,7 @@ class ConfigReloader:
             ("server", self.config.server, new.server),
             ("reporting", self.config.reporting, new.reporting),
             ("reporting.email", self.config.reporting.email, new.reporting.email),
+            ("charts", self.config.charts, new.charts),
             ("admin.ai", self.config.admin_ai, new.admin_ai),
             ("oauth", self.config.oauth, new.oauth),
         ]

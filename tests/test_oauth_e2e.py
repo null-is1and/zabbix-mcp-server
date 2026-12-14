@@ -56,12 +56,10 @@ hook landed in 1.26).
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import contextlib
 import hashlib
 import os
-import re
 import secrets
 import socket
 import subprocess
@@ -85,7 +83,7 @@ def _free_port() -> int:
     return port
 
 
-def _wait_for_health(url: str, timeout: float = 20.0) -> None:
+def _wait_for_health(url: str, timeout: float = 30.0) -> None:
     deadline = time.time() + timeout
     last_exc = None
     while time.time() < deadline:

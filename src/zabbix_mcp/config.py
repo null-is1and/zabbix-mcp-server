@@ -286,9 +286,76 @@ class ZabbixServerConfig:
     # either way: the caller's token can only narrow what Zabbix allows,
     # never widen what this server allows.
     user_token: str = "off"
+    # The lowest severity problem_active_get and problem_history_get return
+    # on this server when the call names none: "" (default) takes
+    # [server].problem_min_severity, "off" switches the default off for this
+    # server whatever [server] says, a severity name sets it for this server.
+    problem_min_severity: str = ""
 
 
 USER_TOKEN_MODES = ("off", "allowed", "required")
+
+#: Zabbix severities in their order; the index is the numeric code.
+SEVERITY_NAMES = ("not_classified", "information", "warning", "average", "high", "disaster")
+
+
+def _min_severity_setting(value: object, where: str, *, allow_off: bool) -> str:
+    """A severity floor as it stands in the file: a name, its code 0-5, or
+    nothing. ``allow_off`` is the per-server form, where "off" is a value of
+    its own (do not inherit the default of [server])."""
+    if value is None or value is False:
+        return ""
+    if isinstance(value, bool):
+        raise ConfigError(f"{where} must be a severity name, got true")
+    if isinstance(value, int):
+        if 0 <= value < len(SEVERITY_NAMES):
+            return SEVERITY_NAMES[value]
+        raise ConfigError(f"{where} must be between 0 and 5, got {value}")
+    text = str(value).strip().lower().replace(" ", "_").replace("-", "_")
+    if text == "":
+        return ""
+    if text == "off":
+        return "off" if allow_off else ""
+    if text in ("0", "1", "2", "3", "4", "5"):
+        return SEVERITY_NAMES[int(text)]
+    if text in SEVERITY_NAMES:
+        return text
+    names = ", ".join(f'"{n}"' for n in SEVERITY_NAMES)
+    raise ConfigError(
+        f"{where} must be one of {names}" + (', "off"' if allow_off else "")
+        + f" or empty, got {value!r}")
+
+
+def shown_min_severity(value: object, *, allow_off: bool) -> str:
+    """What a form shows for a stored value: the name the loader would read
+    it as (``3`` and ``"Not classified"`` are valid in the file), or "" for
+    one the loader would refuse."""
+    try:
+        return _min_severity_setting(value, "problem_min_severity", allow_off=allow_off)
+    except ConfigError:
+        return ""
+
+
+def severities_from(floor: str) -> list[int]:
+    """The severity codes at and above *floor* (a name from SEVERITY_NAMES)."""
+    return list(range(SEVERITY_NAMES.index(floor), len(SEVERITY_NAMES)))
+
+
+def problem_min_severity_for(config: object, server_name: str) -> tuple[str, str]:
+    """The configured severity floor for *server_name* and where it is set.
+
+    ("", "") when none applies: the tools then keep their built-in default.
+    """
+    servers = getattr(config, "zabbix_servers", None) or {}
+    own = getattr(servers.get(server_name), "problem_min_severity", "") or ""
+    if own == "off":
+        return "", ""
+    if own:
+        return own, f"[zabbix.{server_name}].problem_min_severity"
+    shared = getattr(getattr(config, "server", None), "problem_min_severity", "") or ""
+    if shared:
+        return shared, "[server].problem_min_severity"
+    return "", ""
 
 
 @dataclass(frozen=True)
@@ -388,6 +455,13 @@ class ServerConfig:
     # refuses its tool calls rather than quietly serving everybody under
     # the shared token it was told not to use for them.
     allow_user_token: bool = False
+    # Credentials stored in Zabbix (media type passwords, webhook tokens, a
+    # chat webhook URL saved as a media address, SNMP communities, PSKs ...)
+    # are replaced by a fixed marker in what the tools return, a write that
+    # sends the marker back is refused, and so is a configuration export
+    # that holds such a value (zabbix_mcp/secret_mask.py, docs/SECRET-MASKING.md).
+    # Off by default: every answer is what Zabbix returned.
+    mask_secrets: bool = False
     # Which tool calls get a row in the portal's audit log (since v1.46):
     # "writes" (default) every call of a tool that changes something,
     # "all" reads as well (one row per call: the file grows fast on a busy
@@ -395,6 +469,13 @@ class ServerConfig:
     # under whose Zabbix identity, the outcome and the duration; never the
     # arguments or the answer. Not written over stdio.
     audit_tool_calls: str = "writes"
+    # The lowest severity problem_active_get and problem_history_get return
+    # when the call names none (issue #121): a severity name, e.g. "average".
+    # Empty (default) = no configured floor, the tools keep their built-in
+    # default (warning and above). [zabbix.<name>].problem_min_severity
+    # overrides it for one server. A call that passes ``severities`` itself
+    # is never changed. The raw problem_get and event_get are not filtered.
+    problem_min_severity: str = ""
     usage_retention_days: int = 30
     # Default zone for every Zabbix entry that has none of its own
     # (issue #75); see ``ZabbixServerConfig.timezone``. Empty = ask Zabbix.
@@ -454,6 +535,32 @@ class ReportingConfig:
     # simply open it. Set false to hand out the MCP link only.
     download_urls: bool = True
     email: ReportEmailConfig = field(default_factory=ReportEmailConfig)
+
+
+CHART_OUTPUTS = ("image", "url")
+
+
+@dataclass(frozen=True)
+class ChartsConfig:
+    """Rendered charts behind a link instead of base64 (issue #121).
+
+    Off by default: with ``links`` on, the server writes PNG files to its
+    data directory and serves them, to anyone who has the link, on the MCP
+    port.
+    """
+
+    # graph_render may store the PNG on the server and answer with a URL
+    # (``output = "url"``). false = the tool answers with base64 only.
+    links: bool = False
+    # How long a link works, in seconds. 0 = charts are kept until an
+    # administrator deletes them on the Charts page of the portal.
+    link_ttl: int = 86400
+    # Ceiling on stored charts. The oldest chart that expires makes room for
+    # a new one; charts that are kept are never dropped automatically.
+    max_charts: int = 200
+    # What graph_render answers with when the call does not say: "image"
+    # (base64, as always) or "url" (only when ``links`` is on).
+    default_output: str = "image"
 
 
 @dataclass(frozen=True)
@@ -531,6 +638,7 @@ class AppConfig:
     admin_ai: AdminAIConfig = field(default_factory=AdminAIConfig)
     oauth: OAuthConfig = field(default_factory=OAuthConfig)
     reporting: ReportingConfig = field(default_factory=ReportingConfig)
+    charts: ChartsConfig = field(default_factory=ChartsConfig)
     # [zabbix.X] sections that failed validation at load time and were
     # skipped (name -> human-readable reason). The admin portal shows
     # these as "config error" instead of the misleading "needs restart"
@@ -572,6 +680,23 @@ def parse_bool(value: object, default: bool) -> bool | None:
     return None
 
 
+def user_disabled(user: object) -> bool:
+    """Whether a portal user (a ``[admin.users.<name>]`` table) is disabled.
+
+    Read through ``parse_bool``: a hand-written ``disabled = "false"`` is an
+    enabled user, not a locked-out one. A value that is no spelling of a
+    switch counts as disabled, the careful side for a flag that takes access
+    away.
+    """
+    if not user:
+        return False
+    try:
+        raw = user.get("disabled")  # type: ignore[attr-defined]
+    except AttributeError:
+        return False
+    return parse_bool(raw, False) is not False
+
+
 def _bool_setting(section: dict, key: str, default: bool, where: str) -> bool:
     """``parse_bool`` for the loader: anything else is a ConfigError."""
     raw = section.get(key)
@@ -606,7 +731,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
     "monitoring": [
         "host", "hostgroup", "hostinterface", "hostprototype",
         "item", "itemprototype", "trigger", "triggerprototype",
-        "problem", "problem_active_get", "event", "history", "trend",
+        "problem", "problem_active_get", "problem_history_get", "event", "history", "trend",
         "graph", "graphitem", "graphprototype",
         "discoveryrule", "discoveryruleprototype",
         "dcheck", "dhost", "drule", "dservice", "httptest", "sla", "service",
@@ -635,7 +760,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
     ],
     "extensions": [
         "graph_render", "anomaly_detect", "capacity_forecast",
-        "item_threshold_search", "problem_active_get",
+        "item_threshold_search", "problem_active_get", "problem_history_get",
         "host_status_get", "hostgroup_overview_get",
         "infrastructure_summary_get", "item_history_summary_get",
         "report_generate", "action_prepare", "action_confirm",
@@ -686,8 +811,11 @@ def _parse_zabbix_server(name: str, srv: object) -> "ZabbixServerConfig":
         # RFC 1123 hostname: labels of [A-Za-z0-9-], 1-63 chars each,
         # total <=253. Reject all-numeric strings that are not valid
         # IPs (catches typos like 0.0.0.0.0.0.0 - too many octets).
+        # An underscore is let through as well: no DNS host name has one,
+        # but Docker and Kubernetes resolve service and container names
+        # that do (http://zabbix_web:8080), and such a URL works.
         if 0 < len(host) <= 253 and _re_url.fullmatch(
-            r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*", host
+            r"(?!-)[A-Za-z0-9_-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9_-]{1,63}(?<!-))*", host
         ):
             if not _re_url.fullmatch(r"[0-9.]+", host):
                 is_valid = True
@@ -741,6 +869,12 @@ def _parse_zabbix_server(name: str, srv: object) -> "ZabbixServerConfig":
             )
         if not api_token:
             raise ConfigError(f"Zabbix server '{name}' is missing 'api_token'")
+        if not isinstance(api_token, str):
+            # a token without quotes (api_token = 12345) was a TypeError that
+            # stopped the whole start instead of skipping this server
+            raise ConfigError(
+                f"Zabbix server '{name}': 'api_token' must be text in quotes "
+                f"(got {type(api_token).__name__})")
         api_token = _resolve_env_vars(api_token)
         if not api_token.strip():
             raise ConfigError(
@@ -761,8 +895,10 @@ def _parse_zabbix_server(name: str, srv: object) -> "ZabbixServerConfig":
         timezone=_validate_timezone_setting(srv.get("timezone", ""), f"[zabbix.{name}].timezone"),
         frontend_username=str(srv.get("frontend_username", "")),
         frontend_password=_resolve_env_vars(str(srv.get("frontend_password", ""))),
-        request_timeout=int(srv.get("request_timeout", 300)),
+        request_timeout=_int_setting(srv, "request_timeout", 300, f"[zabbix.{name}]", empty_is_default=False),
         user_token=_user_token_setting(srv.get("user_token", "off"), name, legacy_auth),
+        problem_min_severity=_min_severity_setting(
+            srv.get("problem_min_severity", ""), f"[zabbix.{name}].problem_min_severity", allow_off=True),
     )
 
 
@@ -821,7 +957,6 @@ def validate_additional_host(entry: str) -> str | None:
     address, optionally with a port (``:8080``, or ``:*`` for any). No
     scheme and no path - that is ``public_url`` / ``allowed_origins``.
     """
-    import re
     if not entry:
         return "'additional_hosts' has an empty entry."
     if "://" in entry or "/" in entry:
@@ -894,6 +1029,51 @@ def _validate_public_url(value: str, tls_cert_file: object) -> str:
     return value.rstrip("/")
 
 
+def _int_setting(raw: dict, key: str, default: int, where: str, *, empty_is_default: bool = True) -> int:
+    """A whole number from the file, or a ConfigError that names the option.
+
+    ``int()`` on a value such as ``"five minutes"`` raised ValueError, which
+    is not a ConfigError: the per-server skip did not catch it and the whole
+    load stopped with a traceback instead of a sentence.
+    """
+    value = raw.get(key, default)
+    if empty_is_default and not value:
+        value = default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: inf, which TOML takes for a number
+        raise ConfigError(f"{where}.{key} must be a whole number, got {value!r}") from None
+
+
+def unknown_tool_entries(entries) -> list[str]:
+    """Entries of ``tools`` / ``disabled_tools`` that select nothing.
+
+    An entry is a group, a tool prefix ("host" for host_get, host_create, ...)
+    or the name of an extension tool. Anything else (a typo, or a whole tool
+    name such as "host_delete") matched no tool and was passed over without
+    a word: a denylist entry that did not deny.
+    """
+    known = set(TOOL_GROUPS)
+    for members in TOOL_GROUPS.values():
+        known.update(members)
+    return [e for e in dict.fromkeys(str(x).strip().lower() for x in entries or ()) if e not in known]
+
+
+def _warn_unknown_tool_entries(key: str, entries) -> None:
+    stray = unknown_tool_entries(entries)
+    if not stray:
+        return
+    effect = ("nothing is switched off by it" if key == "disabled_tools"
+              else "no tool is registered for it")
+    logger.warning(
+        "config: [server].%s entry %s matches no tool group, tool prefix or extension tool; %s. "
+        "The filter goes by prefix: \"host\" stands for host_get, host_create, host_update and "
+        "host_delete together, a single API tool such as \"host_delete\" cannot be named. "
+        "The groups and prefixes are listed in config.example.toml.",
+        key, ", ".join(repr(e) for e in stray), effect)
+
+
 def _expand_tool_groups(tools: list[str]) -> list[str]:
     """Expand group names (e.g. 'monitoring') into individual tool prefixes."""
     expanded: list[str] = []
@@ -959,6 +1139,10 @@ def load_config(path: str | Path) -> AppConfig:
 
     # Validate log_level
     log_level = server_raw.get("log_level", "info")
+    if not isinstance(log_level, str):
+        raise ConfigError(
+            f"Invalid log_level {log_level!r}, must be one of: debug, info, warning, error, critical"
+        )
     if log_level.upper() not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
         raise ConfigError(
             f"Invalid log_level '{log_level}', must be one of: debug, info, warning, error, critical"
@@ -974,14 +1158,18 @@ def load_config(path: str | Path) -> AppConfig:
     if tools_raw is not None:
         if not isinstance(tools_raw, list):
             raise ConfigError("'tools' must be a list of tool group names")
-        tools_filter = _expand_tool_groups([str(t) for t in tools_raw])
+        # spaces around an entry are a typo here; token and OAuth scopes are
+        # NOT stripped (a scope that selected nothing must not start to select)
+        tools_filter = _expand_tool_groups([str(t).strip() for t in tools_raw])
+        _warn_unknown_tool_entries("tools", tools_raw)
 
     disabled_tools_raw = server_raw.get("disabled_tools")
     disabled_tools_filter: list[str] | None = None
     if disabled_tools_raw is not None:
         if not isinstance(disabled_tools_raw, list):
             raise ConfigError("'disabled_tools' must be a list of tool group names")
-        disabled_tools_filter = _expand_tool_groups([str(t) for t in disabled_tools_raw])
+        disabled_tools_filter = _expand_tool_groups([str(t).strip() for t in disabled_tools_raw])
+        _warn_unknown_tool_entries("disabled_tools", disabled_tools_raw)
 
     # TLS configuration
     tls_cert_file = server_raw.get("tls_cert_file")
@@ -1193,7 +1381,10 @@ def load_config(path: str | Path) -> AppConfig:
         health_check_timeout=health_timeout_raw,
         usage_stats=usage_stats_raw,
         allow_user_token=_bool_setting(server_raw, "allow_user_token", False, "[server]"),
+        mask_secrets=_bool_setting(server_raw, "mask_secrets", False, "[server]"),
         audit_tool_calls=_audit_tool_calls_setting(server_raw.get("audit_tool_calls", "writes")),
+        problem_min_severity=_min_severity_setting(
+            server_raw.get("problem_min_severity", ""), "[server].problem_min_severity", allow_off=False),
         usage_retention_days=usage_retention_raw,
         report_logo=server_raw.get("report_logo"),
         report_company=server_raw.get("report_company", ""),
@@ -1248,8 +1439,8 @@ def load_config(path: str | Path) -> AppConfig:
         api_key=str(ai_raw.get("api_key", "") or "").strip(),
         model=str(ai_raw.get("model", "") or "").strip(),
         api_base=str(ai_raw.get("api_base", "") or "").strip(),
-        max_tokens=int(ai_raw.get("max_tokens", 8000) or 8000),
-        timeout=int(ai_raw.get("timeout", 180) or 180),
+        max_tokens=_int_setting(ai_raw, "max_tokens", 8000, "[admin.ai]"),
+        timeout=_int_setting(ai_raw, "timeout", 180, "[admin.ai]"),
     )
 
     # Optional [oauth] block for the embedded OAuth 2.1 AS. Missing
@@ -1266,9 +1457,9 @@ def load_config(path: str | Path) -> AppConfig:
         login_path=str(oauth_raw.get("login_path", "/oauth/login") or "/oauth/login"),
         dynamic_registration_enabled=_bool_setting(oauth_raw, "dynamic_registration_enabled", True, "[oauth]"),
         default_scopes=[str(s) for s in default_scopes_raw],
-        auth_code_ttl_seconds=int(oauth_raw.get("auth_code_ttl_seconds", 600) or 600),
-        access_token_ttl_seconds=int(oauth_raw.get("access_token_ttl_seconds", 3600) or 3600),
-        refresh_token_ttl_seconds=int(oauth_raw.get("refresh_token_ttl_seconds", 30 * 24 * 3600) or 30 * 24 * 3600),
+        auth_code_ttl_seconds=_int_setting(oauth_raw, "auth_code_ttl_seconds", 600, "[oauth]"),
+        access_token_ttl_seconds=_int_setting(oauth_raw, "access_token_ttl_seconds", 3600, "[oauth]"),
+        refresh_token_ttl_seconds=_int_setting(oauth_raw, "refresh_token_ttl_seconds", 30 * 24 * 3600, "[oauth]"),
     )
 
     # ------------------------------------------------------------------
@@ -1296,14 +1487,14 @@ def load_config(path: str | Path) -> AppConfig:
     email_cfg = ReportEmailConfig(
         enabled=email_enabled,
         smtp_host=str(email_raw.get("smtp_host", "") or ""),
-        smtp_port=int(email_raw.get("smtp_port", 587) or 587),
+        smtp_port=_int_setting(email_raw, "smtp_port", 587, "[reporting.email]"),
         smtp_user=str(email_raw.get("smtp_user", "") or ""),
         smtp_password=_resolve_env_vars(str(email_raw.get("smtp_password", "") or "")),
         from_address=str(email_raw.get("from_address", "") or ""),
         use_starttls=_bool_setting(email_raw, "use_starttls", True, "[reporting.email]"),
         use_ssl=_bool_setting(email_raw, "use_ssl", False, "[reporting.email]"),
         verify_tls=_bool_setting(email_raw, "verify_tls", True, "[reporting.email]"),
-        timeout=int(email_raw.get("timeout", 30) or 30),
+        timeout=_int_setting(email_raw, "timeout", 30, "[reporting.email]"),
         allowed_recipients=list(allowed_recipients_raw),
     )
     if email_enabled:
@@ -1339,6 +1530,28 @@ def load_config(path: str | Path) -> AppConfig:
         email=email_cfg,
     )
 
+    charts_raw = raw.get("charts", {}) or {}
+    if not isinstance(charts_raw, dict):
+        raise ConfigError("'[charts]' must be a table")
+    chart_ttl_raw = charts_raw.get("link_ttl", 86400)
+    if isinstance(chart_ttl_raw, bool) or not isinstance(chart_ttl_raw, int) \
+            or not (chart_ttl_raw == 0 or 60 <= chart_ttl_raw <= 31536000):
+        raise ConfigError(
+            "'[charts].link_ttl' must be 0 (charts are kept) or an integer between 60 and "
+            "31536000 seconds")
+    chart_max_raw = charts_raw.get("max_charts", 200)
+    if isinstance(chart_max_raw, bool) or not isinstance(chart_max_raw, int) or not (1 <= chart_max_raw <= 5000):
+        raise ConfigError("'[charts].max_charts' must be an integer between 1 and 5000")
+    chart_output_raw = str(charts_raw.get("default_output", "image") or "image").strip().lower()
+    if chart_output_raw not in CHART_OUTPUTS:
+        raise ConfigError("'[charts].default_output' must be \"image\" or \"url\"")
+    charts_cfg = ChartsConfig(
+        links=_bool_setting(charts_raw, "links", False, "[charts]"),
+        link_ttl=chart_ttl_raw,
+        max_charts=chart_max_raw,
+        default_output=chart_output_raw,
+    )
+
     if transport != "stdio" and "auth_token" in server_raw and server_raw.get("auth_token") is not None \
             and not _resolve_env_vars(str(server_raw["auth_token"])).strip():
         # auth_token = "${MCP_AUTH_TOKEN}" with the variable set but empty
@@ -1358,4 +1571,5 @@ def load_config(path: str | Path) -> AppConfig:
         admin_ai=admin_ai, oauth=oauth_cfg,
         skipped_zabbix_servers=dict(skipped_servers),
         reporting=reporting_cfg,
+        charts=charts_cfg,
     )

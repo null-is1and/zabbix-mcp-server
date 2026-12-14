@@ -65,7 +65,7 @@ def _make_config(**server_overrides):
 class TestVersion(unittest.TestCase):
     def test_version_is_string(self):
         self.assertIsInstance(__version__, str)
-        self.assertTrue(len(__version__) > 0)
+        self.assertGreater(len(__version__), 0)
 
 
 class TestConfig(unittest.TestCase):
@@ -249,7 +249,7 @@ class TestToolRegistration(unittest.TestCase):
 
     def test_register_write_tools_false_registers_only_read_tools(self):
         from mcp.server.mcpserver import MCPServer
-        import zabbix_mcp.server as srv
+        from zabbix_mcp import server as srv
 
         cfg = _make_config()
         mgr = ClientManager(cfg)
@@ -259,7 +259,7 @@ class TestToolRegistration(unittest.TestCase):
         names = {t.name for t in mcp._tool_manager.list_tools()}
         self.assertEqual(len(names), count)
         self.assertFalse(names & srv._WRITE_TOOLS, sorted(names & srv._WRITE_TOOLS))
-        self.assertTrue({m.tool_name for m in ALL_METHODS if m.read_only} <= names)
+        self.assertLessEqual({m.tool_name for m in ALL_METHODS if m.read_only}, names)
         self.assertIn("health_check", names)
         self.assertNotIn("host_create", names)
         self.assertNotIn("zabbix_raw_api_call", names)
@@ -1794,22 +1794,34 @@ class TestToolsListTokenFilter(unittest.TestCase):
         self.assertNotIn("user_get", names)
         self.assertNotIn("user_create", names)
         self.assertNotIn("action_create", names)
-        self.assertNotIn("graph_render", names)
+        # an extension tool is listed when its call would pass: graph_render
+        # asks for "graph", which monitoring holds
+        self.assertIn("graph_render", names)
+        self.assertNotIn("action_prepare", names)
 
     def test_extensions_scope_brings_in_extension_tools(self):
+        # ... those it can call with it: the tools that take the method as
+        # an argument and health_check. graph_render needs "graph" and
+        # capacity_forecast host + item + trend, as their calls do.
         names = self._filter_with(["extensions"])
-        self.assertIn("graph_render", names)
+        self.assertIn("action_prepare", names)
+        self.assertIn("zabbix_raw_api_call", names)
         self.assertIn("health_check", names)
-        self.assertIn("capacity_forecast", names)
+        self.assertNotIn("graph_render", names)
+        self.assertNotIn("capacity_forecast", names)
         self.assertNotIn("host_get", names)
+        names = self._filter_with(["extensions", "graph"])
+        self.assertIn("graph_render", names)
 
     def test_individual_extension_tool_in_scope(self):
-        # If user grants only graph_render explicitly, only that extension
-        # tool comes back, the rest of "extensions" group stays hidden.
-        names = self._filter_with(["graph_render"])
-        self.assertIn("graph_render", names)
-        self.assertNotIn("health_check", names)
+        # The name of a tool that takes the method as an argument brings in
+        # that tool only; the name of graph_render does not stand in for the
+        # "graph" scope its call asks for.
+        names = self._filter_with(["action_prepare"])
+        self.assertIn("action_prepare", names)
+        self.assertNotIn("zabbix_raw_api_call", names)
         self.assertNotIn("capacity_forecast", names)
+        self.assertNotIn("graph_render", self._filter_with(["graph_render"]))
 
     def test_monitoring_plus_read_only_keeps_only_reads(self):
         names = self._filter_with(["monitoring"], read_only=True)

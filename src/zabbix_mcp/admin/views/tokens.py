@@ -29,7 +29,6 @@ from zabbix_mcp.admin.config_writer import (
     add_config_table,
     load_config_document,
     remove_config_table,
-    update_config_section,
     TOMLKIT_AVAILABLE,
 )
 from zabbix_mcp.admin.audit_writer import write_audit
@@ -128,7 +127,7 @@ def _get_global_context(admin_app) -> dict:
             if isinstance(raw_hosts, list):
                 global_allowed_hosts = list(raw_hosts)
         except Exception:
-            pass
+            pass  # config not readable: the form shows no global restrictions
     # Expand groups into individual tool prefixes for the full disabled set
     from zabbix_mcp.config import _expand_tool_groups
     expanded_disabled = _expand_tool_groups(disabled_tools) if disabled_tools else []
@@ -141,7 +140,7 @@ def _get_global_context(admin_app) -> dict:
             zabbix_section = doc.get("zabbix", {})
             zabbix_servers = list(zabbix_section.keys())
         except Exception:
-            pass
+            pass  # config not readable: only the loaded servers below are offered
     # Also include runtime servers
     if hasattr(admin_app, 'client_manager'):
         for s in admin_app.client_manager.server_names:
@@ -432,7 +431,6 @@ async def token_create(request: Request) -> Response:
     raw_token, token_hash = TokenStore.generate_token()
 
     # Create a safe config key from the name
-    import re
     token_id = re.sub(r"[^a-z0-9_]", "_", name.lower())[:50]
     if not token_id or not token_id[0].isalpha():
         token_id = "t_" + token_id
@@ -508,7 +506,7 @@ async def token_detail(request: Request) -> Response:
     token_id = request.path_params["token_id"]
     token = admin_app.token_store.get_token(token_id)
     if not token:
-        return RedirectResponse("/tokens", status_code=303)
+        return admin_app.flash_redirect("/tokens", "That token does not exist (any more). These are the tokens there are.", "warning")
 
     if request.method == "POST" and session.role == "viewer":
         # it fell through to the page as if the save had simply done nothing
@@ -650,18 +648,6 @@ async def token_detail(request: Request) -> Response:
             doc = load_config_document(admin_app.config_path)
             tokens_section = doc.get("tokens", {})
             if token_id in tokens_section:
-                # Detect if any non-name field actually changed
-                current = dict(tokens_section[token_id])
-                changed_restart = any(k in current for k in removals)
-                for k, v in updates.items():
-                    if k == "name":
-                        continue
-                    old_val = str(current.get(k, ""))
-                    new_val = str(v)
-                    if old_val != new_val:
-                        changed_restart = True
-                        break
-
                 for k, v in updates.items():
                     tokens_section[token_id][k] = v
                 for k in removals:
@@ -730,7 +716,9 @@ def _render_detail(admin_app, request: Request, session, token, form=None, error
         stats = getattr(admin_app.config, "_usage", None)
         if stats is not None:
             now = _time.time()
-            ctx["usage_30d"] = stats.summary(now - 30 * 86400, now, caller=token_id)["total"]
+            from zabbix_mcp.usage import clean_id
+            # the statistics keep a caller under its cleaned id (usage.record)
+            ctx["usage_30d"] = stats.summary(now - 30 * 86400, now, caller=clean_id(token_id))["total"]
     except Exception:  # noqa: BLE001 - the page works without the numbers
         logger.debug("Usage of token %s not read", token_id, exc_info=True)
     ctx["can_manage"] = session.role != "viewer" and not _beyond_role(session.role, token.scopes)
@@ -917,7 +905,6 @@ def _reload_tokens(admin_app) -> None:
     try:
         doc = load_config_document(admin_app.config_path)
         tokens_raw = doc.get("tokens", {})
-        tokens_config = {k: dict(v) for k, v in tokens_raw.items()}
-        admin_app.token_store.load_from_config(tokens_config)
+        admin_app.token_store.load_from_config(tokens_raw)
     except Exception as e:
         logger.error("Failed to reload tokens: %s", e)

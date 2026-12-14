@@ -60,7 +60,12 @@ MAX_CALLERS = 2000
 OTHER = "(other)"
 
 _FILE_RE = re.compile(r"^usage-(\d{4}-\d{2}-\d{2})\.json$")
-_SAFE_ID = re.compile(r"[^A-Za-z0-9_.:@/() -]")
+#: what an id or a name cannot hold: control characters (one line) and "|",
+#: which separates hour, caller and tool in a bucket key. Anything else stays:
+#: a token name is what the operator typed ("Přehled Tomáš"), and two ids that
+#: differ in one character ("ci+prod", "ci#prod") must not become one caller. The
+#: page escapes HTML, the CSV export guards formulas (admin/views/usage.py).
+_SAFE_ID = re.compile(r"[\x00-\x1f\x7f-\x9f|\u2028\u2029]")
 
 
 def _day(ts: float) -> str:
@@ -123,9 +128,10 @@ class UsageStats:
             with self._lock:
                 if caller not in self._callers and len(self._callers) >= MAX_CALLERS:
                     caller, label, kind = OTHER, OTHER, "other"
+                label = clean_id(label, 160)
                 info = self._callers.get(caller)
                 if info is None or info.get("label") != label or info.get("kind") != kind:
-                    self._callers[caller] = {"label": clean_id(label, 160), "kind": kind, "last": now}
+                    self._callers[caller] = {"label": label, "kind": kind, "last": now}
                     self._callers_dirty = True
                 else:
                     info["last"] = now
@@ -233,6 +239,9 @@ class UsageStats:
             entry["last"] = info.get("last")
         # every slot of the period, the empty ones included: a gap is a finding
         first = (int(since) // 3600) * 3600 if hourly else ((int(since) + offset) // 86400) * 86400 - offset
+        # at most 1000 slots, and the latest ones: a long custom period keeps its recent part
+        last = (int(until) // 3600) * 3600 if hourly else ((int(until) + offset) // 86400) * 86400 - offset
+        first = max(first, last - 999 * step)
         slots = []
         slot = first
         while slot <= until and len(slots) < 1000:
@@ -273,7 +282,7 @@ class UsageStats:
             try:
                 self._lock_file.close()
             except OSError:
-                pass
+                pass  # best effort: the lock goes away with the process in any case
             self._lock_file = None
 
     def _run(self) -> None:
@@ -341,7 +350,7 @@ class UsageStats:
         try:
             os.chmod(tmp, 0o640)
         except OSError:
-            pass
+            pass  # chmod not permitted here: the file keeps the mode it was created with
         os.replace(tmp, path)
 
     def _prune_files(self, cutoff: str) -> None:
@@ -351,7 +360,7 @@ class UsageStats:
                 if match and match.group(1) < cutoff:
                     entry.unlink()
         except OSError:
-            pass
+            pass  # housekeeping only: the next prune tries again
 
     def _claim(self) -> None:
         """Take the directory for this process (an advisory lock on a file in

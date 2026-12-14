@@ -36,9 +36,8 @@ instead of an OAuth round-trip per session.
 **Yes for production, no for localhost.**
 
 OAuth 2.1 (and RFC 8414) mandate HTTPS for the issuer URL. The MCP
-framework enforces this at startup - if `public_url` is not HTTPS and
-the host is not `localhost` / `127.0.0.1`, the server refuses to boot
-the OAuth routes.
+server enforces this at startup - if `public_url` is not HTTPS and
+the host is not `localhost` / `127.0.0.1`, the server does not start.
 
 | `public_url` | Allowed? | Use for |
 |---|---|---|
@@ -388,9 +387,9 @@ identity store. If you have an admin user `tomas`, that is the
 username they type into ChatGPT's login screen.
 
 Failed logins return HTTP 401 with the form re-rendered. The login
-view does not implement rate limiting on its own - the existing
-`[server].rate_limit` and the admin portal's POST rate limit cover
-brute-force at the transport layer.
+view has its own limit: 5 failed attempts per client address inside a
+rolling 5-minute window, then HTTP 429 until the oldest one leaves the
+window. (`[server].rate_limit` counts tool calls, not logins.)
 
 ## Token binding (RFC 8707)
 
@@ -462,7 +461,7 @@ OAuth scopes map 1:1 to the existing `[tokens.X].scopes` system:
 | `alerts` | `action_*`, `alert_*`, `mediatype_*`, `script_*` |
 | `users` | `user_*`, `usergroup_*`, `role_*`, `mfa_*` |
 | `administration` | `settings_*`, `housekeeping_*`, `proxy_*`, `auditlog_*`, ... |
-| `extensions` | `graph_render`, `report_generate`, `problem_active_get`, `health_check`, ... |
+| `extensions` | `graph_render`, `report_generate`, `problem_active_get`, `problem_history_get`, `health_check`, ... |
 
 Individual tool prefixes also work as scopes; e.g. a client granted
 `scopes = ["host", "graph_render"]` sees only `host_*` and
@@ -485,7 +484,10 @@ login. Refresh tokens are rotated per OAuth 2.1 §4.3.1.
 
 ## Disabling OAuth
 
-Set `enabled = false` in `[oauth]` (or remove the section). The
+In the portal: OAuth Clients - Switch OAuth off (administrators only). It is
+refused while OAuth is the only authentication (no `[tokens.*]`, no
+`[server].auth_token`); until the restart, Keep OAuth on takes it back.
+In the file: set `enabled = false` in `[oauth]` (or remove the section). The
 server falls back to legacy bearer auth (`[tokens.X]`) on the next
 restart. Existing registered clients in `[oauth_clients.*]` stay in
 the config but are not advertised; remove them by hand if you want a
@@ -501,7 +503,13 @@ clean slate.
   reflects the real caller, not the proxy.
 - `dynamic_registration_enabled = false` if you do not want random
   callers registering clients against your server. With the flag off,
-  the operator must add `[oauth_clients.<id>]` entries by hand.
+  the operator must add `[oauth_clients.<id>]` entries by hand:
+  `redirect_uris` (the exact callback of the client) is the one
+  mandatory key, `<id>` is the client id to enter in the client, and
+  the client is a public one (PKCE, no secret) unless the block says
+  otherwise. Add `scope = "*"` when the client sends a `scope`
+  parameter: a scope the block does not name is refused with
+  `invalid_scope`. Applied by a reload.
 - Restrict `allowed_hosts` to the legitimate client networks (it is the
   client IP allowlist) and keep `allowed_origins` to the web origins that
   should reach the server. The OAuth endpoints sit behind the same IP
@@ -519,9 +527,11 @@ The "Advanced OAuth settings" panel needs to reach
 `<public_url>/.well-known/oauth-protected-resource`. Hit both URLs
 from a browser; both must return JSON with HTTP 200.
 
-If `public_url` is not set, the metadata documents advertise the
-literal bind host (e.g. `http://0.0.0.0:8080`) which is not reachable
-from ChatGPT's side. Set `public_url` to the externally-visible URL.
+If `public_url` is not set and the server has no TLS of its own, the
+address OAuth would advertise is the plain-http bind host (e.g.
+`http://0.0.0.0:8080`). The server then does not start at all (the log
+says "OAuth needs https ... The server does not start."), static
+tokens included. Set `public_url` to the externally-visible https URL.
 
 **Login redirects to `/oauth/login` then says "expired"**
 

@@ -68,18 +68,27 @@
                 <small class="text-muted">{% if server.password %}Password is set and is never shown here. Leave empty to keep it; type a new value to replace it.{% else %}Not configured. Required with Legacy auth.{% endif %} <code>${ENV_VAR}</code> references are supported.</small>
             </div>
         </div>
-        <div class="form-group" style="display:flex; gap:24px;">
+        <div class="form-group" style="display:flex; flex-wrap:wrap; gap:12px 24px; white-space:nowrap;">
             <span class="label-with-help"><label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
                 <input type="checkbox" name="read_only" id="srv-ro" {% if server.read_only %}checked{% endif %}> Read-only
             </label> <span class="tooltip-icon" tabindex="0" data-tooltip="When checked, MCP tools that mutate Zabbix data (host_create, item_update, ...) are blocked at the server level. Recommended for production: leave checked and grant per-token write scope only when needed.">&#x1F6C8;</span></span>
             <span class="label-with-help"><label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
                 <input type="checkbox" name="verify_ssl" id="srv-ssl" {% if server.verify_ssl %}checked{% endif %}> Verify SSL
             </label> <span class="tooltip-icon" tabindex="0" data-tooltip="Verify the Zabbix frontend's TLS certificate against the system trust store. Uncheck only for self-signed certs in dev / lab environments. Off in production = MITM risk.">&#x1F6C8;</span></span>
+            <span class="label-with-help"><label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+                <input type="checkbox" name="skip_version_check" id="srv-skip-version" {% if server.skip_version_check %}checked{% endif %}> Skip version check
+            </label> <span class="tooltip-icon" tabindex="0" data-tooltip="The Zabbix client library refuses a Zabbix release it was not tested with. Tick this to connect anyway: for a Zabbix newer than the library knows, or one older than it still supports. The tools then work as far as that release's API allows.">&#x1F6C8;</span></span>
         </div>
         <div class="form-group">
             <label class="form-label" for="srv-timeout">Request timeout (seconds) <span class="tooltip-icon" tabindex="0" data-tooltip="Per-call HTTP timeout. Long-running queries (large host.get / history.get / configuration.export) need higher values. Default 300 matches Zabbix PHP max_execution_time.">&#x1F6C8;</span></label>
-            <input type="number" name="request_timeout" id="srv-timeout" class="form-input" min="5" max="3600" step="5" value="{{ server.request_timeout | default(300) }}" style="max-width:140px;">
-            <small class="text-muted">HTTP timeout for Zabbix API calls. Default <code>300</code> matches the Zabbix PHP frontend's <code>max_execution_time</code>. Lower it for a slow WAN link you want to fail fast on; raise it for workflows that export large templates or fetch long history ranges.</small>
+            <input type="number" name="request_timeout" id="srv-timeout" class="form-input" min="5" max="3600" step="5" value="{% if stored_server is defined %}{{ server.request_timeout | default(300) }}{% else %}{{ [[(server.request_timeout | default(300) | int), 5] | max, 3600] | min }}{% endif %}" style="max-width:140px;">
+            {% set _stored_timeout = server.request_timeout | default(300) | int %}
+            {% if stored_server is not defined and timeout_not_a_number %}
+            <div class="form-hint" role="note" style="color:var(--color-warning-text, var(--color-warning));"><code>config.toml</code> has <code>{{ timeout_not_a_number }}</code> here, which is not a whole number of seconds: the server is skipped at start because of it. Saving this page changes it to the default <code>300</code>. Leave the page without saving to keep the value of the file.</div>
+            {% elif stored_server is not defined and (_stored_timeout > 3600 or _stored_timeout < 5) %}
+            <div class="form-hint" role="note" style="color:var(--color-warning-text, var(--color-warning));"><code>config.toml</code> has <code>{{ _stored_timeout }}</code> seconds here. The portal saves 5 to 3600, so saving this page changes it to <code>{{ [[_stored_timeout, 5] | max, 3600] | min }}</code>. {% if _stored_timeout > 3600 %}A call that waits holds one of the server's worker threads for that long, and a few of them waiting for more than an hour leave none for anybody else.{% else %}Below 5 seconds an ordinary Zabbix API call does not finish and every tool call fails.{% endif %} Leave the page without saving to keep the value of the file.</div>
+            {% endif %}
+            <small class="text-muted">HTTP timeout for Zabbix API calls, 5 to 3600 seconds. Default <code>300</code> matches the Zabbix PHP frontend's <code>max_execution_time</code>. Lower it for a slow WAN link you want to fail fast on; raise it for workflows that export large templates or fetch long history ranges.</small>
         </div>
         <div class="form-group">
             <label class="form-label" for="srv-user-token">Caller's Zabbix token <span class="tooltip-icon" tabindex="0" data-tooltip="Whose Zabbix identity a tool call uses. Off: always the API token above. Allowed: a caller that sends its own Zabbix API token in the X-Zabbix-Token header is served under that token. Required: calls without it are refused.">&#x1F6C8;</span></label>
@@ -97,6 +106,19 @@
             <div class="form-hint" style="color:var(--text-primary);" role="note"><strong>Switched off for this MCP server as a whole</strong>, so it cannot be switched on here yet{% if user_token_mode == 'required' %}; this server is set to Required and takes no tool calls meanwhile{% elif user_token_mode in ('allowed', 'true') %}; this server behaves as Off meanwhile{% endif %}. {% if current_user_role == 'admin' %}Allow it first in <a href="/settings#caller-token">Settings - TLS &amp; Network Security - Caller's Zabbix token</a>, then choose a mode here.{% else %}An administrator allows it in Settings - TLS &amp; Network Security - Caller's Zabbix token.{% endif %}</div>
             {% endif %}
             <small class="text-muted">With <strong>Allowed</strong> or <strong>Required</strong>, an MCP client may send its own Zabbix API token in the header <code>X-Zabbix-Token: &lt;token&gt;</code> (or <code>{{ edit_server_name }}=&lt;token&gt;</code> when several servers take one). The call then runs in Zabbix as that user, so Zabbix permissions and the Zabbix audit log apply per person. Everything this server enforces still applies first: the MCP token's scopes, read-only, allowed servers, disabled tools and the rate limit. The API token above stays in use for the server's own work (health check, version, time zone, graph images) and, with <strong>Allowed</strong>, for callers that send no token. HTTP transport only. Applies without a restart.</small>
+        </div>
+        <div class="form-group">
+            <label class="form-label" for="srv-problem-min-severity">Default problem severity <span class="tooltip-icon" tabindex="0" data-tooltip="The lowest severity problem_active_get and problem_history_get return on this Zabbix server when the call names none. A call that passes severities itself is never changed, and the raw problem_get and event_get are not filtered.">&#x1F6C8;</span></label>
+            {% set srv_min_sev = (server.problem_min_severity | default('')) | string | lower %}
+            {% set global_sev_label = (global_min_severity | replace('_', ' ') ~ ' and above') if global_min_severity else 'off, built-in warning and above' %}
+            <select name="problem_min_severity" id="srv-problem-min-severity" class="form-select" style="max-width:360px;">
+                <option value="" {% if not srv_min_sev %}selected{% endif %}>MCP server default ({{ global_sev_label }})</option>
+                <option value="off" {% if srv_min_sev == 'off' %}selected{% endif %}>Off for this server (built-in: warning and above)</option>
+                {% for value, label in [('not_classified', 'Not classified and above (everything)'), ('information', 'Information and above'), ('warning', 'Warning and above'), ('average', 'Average and above'), ('high', 'High and above'), ('disaster', 'Disaster only')] %}
+                <option value="{{ value }}" {% if srv_min_sev == value %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+            <small class="text-muted">Which problems the AI client gets from <code>problem_active_get</code> and <code>problem_history_get</code> when it does not name severities. The default for all servers is in <a href="/settings#problem-min-severity">Settings</a>.</small>
         </div>
         <div class="form-group">
             <label class="form-label" for="srv-timezone">Time zone <span class="tooltip-icon" tabindex="0" data-tooltip="Zone for *_local timestamps and for dates sent without a zone. Empty = the Zabbix user's zone, then the frontend default, then this host. A token's own zone wins.">&#x1F6C8;</span></label>
