@@ -81,7 +81,7 @@ def config_problem(text: str) -> str | None:
         try:
             os.unlink(tmp_name)
         except OSError:
-            pass
+            pass  # the temporary file is gone already
 
     server = cfg.server
     for key in ("host", "log_file", "tls_cert_file", "tls_key_file", "public_url"):
@@ -294,9 +294,31 @@ def add_config_table(config_path: str | Path, section: str, key: str, data: dict
     for k, v in data.items():
         sub_table.add(k, v)
 
-    doc[section].add(key, sub_table)
+    # Assigned, not .add(): tomlkit hands out [section.*] tables that are not
+    # adjacent in the file as a proxy that has no add().
+    doc[section][key] = sub_table
     save_config_document(config_path, doc)
     logger.info("Added config table [%s.%s]", section, key)
+
+
+def rename_table_header(doc: "tomlkit.TOMLDocument", section: str, old: str, new: str) -> "tomlkit.TOMLDocument | None":
+    """*doc* with ``[section.old]`` called ``[section.new]``, in the same place.
+
+    The order of the tables has a meaning (the first ``[zabbix.*]`` is the
+    default server), and tomlkit cannot rename a key, so the header is
+    rewritten in the text. None when the result is not exactly the same data
+    under the new name (dotted keys, an inline table).
+    """
+    import re
+    _require_tomlkit()
+    header = re.compile(
+        rf"(?m)^([ \t]*\[[ \t]*{re.escape(section)}[ \t]*\.[ \t]*)([\"']?){re.escape(old)}\2(?=[ \t]*[\].])")
+    renamed = tomlkit.parse(header.sub(lambda m: m.group(1) + new, tomlkit.dumps(doc)))
+    before, after = doc.unwrap(), renamed.unwrap()
+    expected = [(new if k == old else k, v) for k, v in before.pop(section, {}).items()]
+    if list(after.pop(section, {}).items()) != expected or after != before:
+        return None
+    return renamed
 
 
 def remove_config_table(config_path: str | Path, section: str, key: str) -> None:
@@ -346,7 +368,7 @@ def signal_reload(pid_file: str | None = None) -> None:
                 if candidate > 0:
                     pid = candidate
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-            pass
+            pass  # no systemd here, or no answer from it: pid stays None
 
     if pid is None:
         logger.warning("Could not determine server PID, skipping reload signal")

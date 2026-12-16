@@ -26,6 +26,9 @@ set -euo pipefail
 INSTALL_DIR="/opt/zabbix-mcp"
 CONFIG_DIR="/etc/zabbix-mcp"
 LOG_DIR="/var/log/zabbix-mcp"
+# generated reports: StateDirectory=zabbix-mcp/reports of the unit below
+STATE_DIR="/var/lib/zabbix-mcp"
+LETSENCRYPT_DIR="/etc/letsencrypt"
 SERVICE_USER="zabbix-mcp"
 SERVICE_NAME="zabbix-mcp-server"
 # Not ${SERVICE_NAME}: the MCP server that ships with Zabbix 8.0 is packaged
@@ -60,12 +63,28 @@ INSTALL_REPORTING=auto
 # --------------------------------------------------------------------------- #
 # Read port from config.toml (falls back to DEFAULT_PORT)
 # --------------------------------------------------------------------------- #
+# The lines of the [server] table only. "port" is a key of [admin] too: the
+# first "port =" of the whole file was the portal's 9090 whenever [server]
+# left its port at the default (or came after [admin]), and the health check,
+# the firewall hint and the printed MCP endpoint then used the wrong port.
+_server_section() {
+    if ! command -v awk >/dev/null 2>&1; then
+        cat "$1" 2>/dev/null    # no awk: the whole file, as before
+        return 0
+    fi
+    # [ \t], not [[:space:]]: mawk 1.3.3 (Ubuntu 20.04, Debian 10) has no character classes
+    awk '
+        /^[ \t]*\[/ { inside = ($0 ~ /^[ \t]*\[[ \t]*server[ \t]*\][ \t\r]*(#.*)?$/); next }
+        inside { print }
+    ' "$1" 2>/dev/null
+}
+
 get_configured_port() {
     local config_file="$CONFIG_DIR/config.toml"
     if [[ -f "$config_file" ]]; then
         local port
         # the value only: a comment after it ("port = 8443  # proxy") is not part of it
-        port=$(grep -E '^\s*port\s*=' "$config_file" | head -1 | sed -e 's/^[^=]*=//' -e 's/#.*$//' | tr -d ' \t"'\''')
+        port=$(_server_section "$config_file" | grep -E '^\s*port\s*=' | head -1 | sed -e 's/^[^=]*=//' -e 's/#.*$//' | tr -d ' \t"'\''')
         if [[ -n "$port" && "$port" =~ ^[0-9]+$ ]]; then
             echo "$port"
             return
@@ -78,7 +97,7 @@ get_configured_host() {
     local config_file="$CONFIG_DIR/config.toml"
     if [[ -f "$config_file" ]]; then
         local host
-        host=$(grep -E '^\s*host\s*=' "$config_file" | head -1 | sed -e 's/^[^=]*=//' -e 's/#.*$//' | tr -d ' \t"'\''')
+        host=$(_server_section "$config_file" | grep -E '^\s*host\s*=' | head -1 | sed -e 's/^[^=]*=//' -e 's/#.*$//' | tr -d ' \t"'\''')
         if [[ -n "$host" ]]; then
             echo "$host"
             return
@@ -239,7 +258,9 @@ What it does:
     3. Removes /opt/zabbix-mcp (virtualenv, binaries)
     4. Removes /etc/zabbix-mcp (config.toml)
     5. Removes /var/log/zabbix-mcp (logs)
-    6. Removes the 'zabbix-mcp' system user
+    6. Removes /var/lib/zabbix-mcp/reports (generated reports)
+    7. Removes the certbot renewal hook of request-tls; the certificates stay
+    8. Removes the 'zabbix-mcp' system user
 
 Paths:
   Install dir:  /opt/zabbix-mcp
@@ -534,8 +555,17 @@ check_permissions() {
 check_health() {
     local port="${1:-$DEFAULT_PORT}"
     local configured_host="${2:-127.0.0.1}"
-    # For curl, always use 127.0.0.1 (0.0.0.0 binds all interfaces, including localhost)
-    local curl_host="127.0.0.1"
+    # Ask the address the server listens on. 0.0.0.0 includes 127.0.0.1 and
+    # "::" includes ::1; a server bound to one address (192.0.2.10, ::1, a host
+    # name) answers on that address only. Asking 127.0.0.1 whatever the host
+    # made every update of such a server end with "the server does not answer".
+    local curl_host="$configured_host"
+    case "$curl_host" in
+        ""|0.0.0.0) curl_host="127.0.0.1" ;;
+        ::)         curl_host="[::1]" ;;
+        \[*)        ;;
+        *:*)        curl_host="[${curl_host}]" ;;
+    esac
 
     # Detect whether TLS is enabled in config.toml (via tls_cert_file)
     # so the health poll hits the right scheme. Before v1.21 we always
@@ -553,7 +583,7 @@ check_health() {
     # finished. Use the correct variable so the TLS detection is a
     # simple opportunistic check, not a hard failure.
     local config_toml="$CONFIG_DIR/config.toml"
-    if [[ -r "$config_toml" ]] && grep -qE '^[[:space:]]*tls_cert_file[[:space:]]*=[[:space:]]*"[^"]+"' "$config_toml" 2>/dev/null; then
+    if [[ -r "$config_toml" ]] && grep -qE "^[[:space:]]*tls_cert_file[[:space:]]*=[[:space:]]*(\"[^\"]+\"|'[^']+')" "$config_toml" 2>/dev/null; then
         scheme="https"
         # Self-signed certs are common in test installs; skip cert
         # validation here since we are hitting the loopback interface.
@@ -910,6 +940,50 @@ remove_guard_unit() {
         fi
     done
     rm -f "/etc/systemd/system/multi-user.target.wants/${GUARD_NAME}.service"
+}
+
+# What uninstall left behind outside its three directories.
+#
+# The reports: the unit's StateDirectory, PDFs with monitoring data. Only the
+# reports directory is this server's; the parent goes when nothing else is in it.
+remove_report_dir() {
+    if [[ -d "$STATE_DIR/reports" ]]; then
+        rm -rf "$STATE_DIR/reports"
+        rmdir "$STATE_DIR" 2>/dev/null || true
+        ok "Removed $STATE_DIR/reports"
+    fi
+}
+
+# What request-tls did: the certbot hook restarts the unit name
+# zabbix-mcp-server after every renewal (once this server is gone that is the
+# server packaged with Zabbix 8.0, or an error in every renewal), and the
+# Let's Encrypt directories and private keys were handed to the service group.
+# The group is deleted with the user; its number would stay on the keys, for
+# whichever group is given that number next. Certbot's own modes are put back.
+# Has to run while the group still exists.
+remove_tls_grants() {
+    local hook="$LETSENCRYPT_DIR/renewal-hooks/deploy/zabbix-mcp-server.sh"
+    if [[ -f "$hook" ]] && grep -q 'install.sh request-tls' "$hook" 2>/dev/null; then
+        rm -f "$hook"
+        ok "Removed certbot renewal hook $hook"
+    fi
+    local dir found=""
+    for dir in "$LETSENCRYPT_DIR/live" "$LETSENCRYPT_DIR/archive"; do
+        [[ -d "$dir" ]] || continue
+        if [[ -n "$(find "$dir" -maxdepth 0 -group "$SERVICE_USER" 2>/dev/null)" ]]; then
+            chgrp 0 "$dir" && chmod 0700 "$dir" && found=1
+        fi
+    done
+    if [[ -d "$LETSENCRYPT_DIR/archive" ]]; then
+        local key
+        while IFS= read -r -d '' key; do
+            chgrp 0 "$key" && chmod 0600 "$key" && found=1
+        done < <(find "$LETSENCRYPT_DIR/archive" -mindepth 2 -maxdepth 2 -type f -name 'privkey*.pem' -group "$SERVICE_USER" -print0 2>/dev/null)
+    fi
+    if [[ -n "$found" ]]; then
+        ok "Let's Encrypt private keys and directories are root-only again (the certificates are kept)"
+    fi
+    return 0
 }
 
 # Before v1.42 the logrotate config was /etc/logrotate.d/zabbix-mcp-server,
@@ -1555,6 +1629,11 @@ do_uninstall() {
     echo "  - Install dir:      $INSTALL_DIR (virtualenv, binaries)"
     echo "  - Config dir:       $CONFIG_DIR (config.toml)"
     echo "  - Log dir:          $LOG_DIR (server.log and rotated logs)"
+    echo "  - Reports:          $STATE_DIR/reports (generated PDF reports)"
+    if [[ -f "$LETSENCRYPT_DIR/renewal-hooks/deploy/zabbix-mcp-server.sh" ]]; then
+        echo "  - Certbot hook:     $LETSENCRYPT_DIR/renewal-hooks/deploy/zabbix-mcp-server.sh"
+        echo "                      (the certificates stay; their private keys become root-only again)"
+    fi
     echo "  - Logrotate config: $LOGROTATE_FILE"
     echo "  - Sudoers rule:     /etc/sudoers.d/${SERVICE_NAME}"
     echo "  - System user:      $SERVICE_USER"
@@ -1641,6 +1720,11 @@ do_uninstall() {
         rm -rf "$LOG_DIR"
         ok "Removed $LOG_DIR"
     fi
+
+    # Remove what lives outside the three directories: the reports, and what
+    # request-tls set up (before the user and its group go)
+    remove_report_dir
+    remove_tls_grants
 
     # Remove system user
     if id "$SERVICE_USER" &>/dev/null; then
@@ -2710,10 +2794,10 @@ for arg in "$@"; do
         --without-reporting)
             INSTALL_REPORTING=false
             ;;
-        -T|--test-config|test-config)
+        -T|--test-config)
             COMMAND="test-config"
             ;;
-        install|update|upgrade|uninstall|set-admin-password|generate-token|request-tls|reload)
+        test-config|install|update|upgrade|uninstall|set-admin-password|generate-token|request-tls|reload)
             # after generate-token / request-tls a word is that command's own
             # argument: a token named "update" is a name, not a command
             if [[ "$COMMAND" == "generate-token" || "$COMMAND" == "request-tls" ]]; then

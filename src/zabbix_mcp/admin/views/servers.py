@@ -31,8 +31,8 @@ from zabbix_mcp.admin.config_writer import (
     add_config_table,
     load_config_document,
     remove_config_table,
+    rename_table_header,
     save_config_document,
-    TOMLKIT_AVAILABLE,
 )
 
 logger = logging.getLogger("zabbix_mcp.admin")
@@ -69,6 +69,23 @@ def _parse_timeout(raw) -> int:
     if v > _MAX_TIMEOUT:
         return _MAX_TIMEOUT
     return v
+
+
+def _timeout_note(raw, saved: int) -> str:
+    """What to tell the administrator when the timeout that was saved is not
+    the one that was asked for, and why there is a limit at all."""
+    try:
+        asked = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return ""
+    if asked > _MAX_TIMEOUT:
+        return (f" The request timeout was lowered from {asked} to {saved} seconds, the most the portal "
+                "saves: a call that waits holds one of the server's worker threads for that long, and a "
+                "few of them waiting for an hour leave none for anybody else.")
+    if asked < _MIN_TIMEOUT:
+        return (f" The request timeout was raised from {asked} to {saved} seconds, the least the portal "
+                "saves: below that an ordinary Zabbix API call does not finish and every tool call fails.")
+    return ""
 
 
 def _parse_timezone(raw) -> tuple[str, str | None]:
@@ -122,7 +139,7 @@ def _render_servers_list(request: Request, admin_app, extra: dict | None = None)
         doc = load_config_document(admin_app.config_path)
         config_zabbix = {k: dict(v) for k, v in doc.get("zabbix", {}).items()}
     except Exception:
-        pass
+        pass  # config not readable: the list stays empty
 
     # Show only servers that exist in the *config* — that's the source of
     # truth the user just edited. Stale live entries (ones that exist in
@@ -135,7 +152,7 @@ def _render_servers_list(request: Request, admin_app, extra: dict | None = None)
         try:
             live_config = client_manager.get_server_config(name)
         except Exception:
-            pass
+            pass  # not loaded by the running server (new or skipped): live_config stays None
 
         # Use config URL (latest saved), fall back to live
         url = cfg.get("url", live_config.url if live_config else "")
@@ -333,7 +350,8 @@ async def server_create(request: Request) -> Response:
         logger.info("Zabbix server '%s' added by %s", name, session.user)
         client_ip = request.client.host if request.client else ""
         write_audit("server_create", user=session.user, target_type="server", target_id=name, ip=client_ip)
-        return admin_app.flash_redirect("/servers", *admin_app.saved_message(f"Server '{name}' added.", session.user))
+        return admin_app.flash_redirect("/servers", *admin_app.saved_message(
+            f"Server '{name}' added." + _timeout_note(form.get("request_timeout"), request_timeout), session.user))
     except Exception as e:
         logger.error("Failed to add server: %s", e)
         return _err(f"Failed to add server: {e}")
@@ -359,8 +377,26 @@ def _edit_context(admin_app, server_name: str) -> dict | None:
     # read_only = false and verify_ssl = false: writes switched on and the
     # certificate check switched off by a save that touched neither.
     from zabbix_mcp.config import parse_bool
+    from zabbix_mcp.config import shown_min_severity
+    # 3 or "Not classified" in the file is the same setting: show it as the option it is
+    srv["problem_min_severity"] = shown_min_severity(srv.get("problem_min_severity", ""), allow_off=True)
     srv["read_only"] = parse_bool(srv.get("read_only"), True) is not False
     srv["verify_ssl"] = parse_bool(srv.get("verify_ssl"), True) is not False
+    srv["skip_version_check"] = parse_bool(srv.get("skip_version_check"), False) is True
+
+    # A timeout that is no number (the loader skips the server for it) was
+    # read as 0 by the page, which then offered 5 and saved it without a word
+    # about what was there. The page says what the file holds and offers the
+    # default.
+    from zabbix_mcp.config import ConfigError, _int_setting
+    timeout_not_a_number = None
+    try:
+        _int_setting(srv, "request_timeout", _DEFAULT_TIMEOUT, "", empty_is_default=False)
+    except ConfigError:
+        # as it is written in the file, quotes included
+        raw = srv["request_timeout"]
+        timeout_not_a_number = raw.as_string() if hasattr(raw, "as_string") else repr(raw)
+        srv["request_timeout"] = _DEFAULT_TIMEOUT
 
     from zabbix_mcp.admin.config_writer import config_mtime
     # Existing server names for the on-blur duplicate-check on
@@ -374,8 +410,10 @@ def _edit_context(admin_app, server_name: str) -> dict | None:
         "active": "servers",
         "edit_server_name": server_name,
         "server": srv,
+        "timeout_not_a_number": timeout_not_a_number,
         "config_mtime": config_mtime(admin_app.config_path),
         "allow_user_token": _allow_user_token(_server_doc(admin_app.config_path)),
+        "global_min_severity": _global_min_severity(_server_doc(admin_app.config_path)),
         "existing_server_names": all_servers,
     }
 
@@ -392,7 +430,8 @@ async def server_edit(request: Request) -> Response:
     if request.method == "GET":
         ctx = _edit_context(admin_app, server_name)
         if ctx is None:
-            return RedirectResponse("/servers", status_code=303)
+            return admin_app.flash_redirect(
+                "/servers", "That Zabbix server is not in config.toml (any more). These are the servers there are.", "warning")
         return admin_app.render("servers_edit.html", request, ctx)
 
     # POST — save changes
@@ -420,9 +459,12 @@ async def server_edit(request: Request) -> Response:
     legacy_auth = "legacy_auth" in form
     read_only = "read_only" in form
     verify_ssl = "verify_ssl" in form
+    skip_version_check = "skip_version_check" in form
     request_timeout = _parse_timeout(form.get("request_timeout"))
     # Whose Zabbix identity tool calls use (off / allowed / required).
     user_token = str(form.get("user_token", "off")).strip().lower() or "off"
+    # Severity floor of the problem tools: "" inherits [server], "off" or a severity name.
+    problem_min_severity = str(form.get("problem_min_severity", "")).strip().lower()
     # Frontend creds for graph_render (v1.27+). Username writes
     # through; password follows the same "leave empty to keep" rule
     # as api_token so the existing value is not wiped on every save.
@@ -446,7 +488,9 @@ async def server_edit(request: Request) -> Response:
             "username": str(form.get("username", "") or ""),
             "read_only": read_only,
             "verify_ssl": verify_ssl,
+            "skip_version_check": skip_version_check,
             "user_token": user_token,
+            "problem_min_severity": problem_min_severity,
             "timezone": str(form.get("timezone", "") or ""),
             "frontend_username": str(form.get("frontend_username", "") or ""),
         })
@@ -513,6 +557,9 @@ async def server_edit(request: Request) -> Response:
                 return admin_app.flash_redirect(_back, "Not saved: the caller's own Zabbix token is switched off for this MCP server as a whole. An administrator switches it on in Settings - TLS & Network Security - Caller's Zabbix token; after that it can be set for this Zabbix server.", "danger")
         if user_token != "off" and legacy_auth:
             return _invalid("The caller's own Zabbix token cannot be combined with Legacy auth: Zabbix 5.0-5.2 has no API tokens a caller could send.")
+        from zabbix_mcp.config import SEVERITY_NAMES
+        if problem_min_severity not in ("", "off", *SEVERITY_NAMES):
+            return _invalid("Default problem severity must be a Zabbix severity, Off or the MCP server's default.")
 
         # Apply field updates to the existing table first
         if url:
@@ -521,6 +568,11 @@ async def server_edit(request: Request) -> Response:
             zabbix[server_name]["api_token"] = api_token
         zabbix[server_name]["read_only"] = read_only
         zabbix[server_name]["verify_ssl"] = verify_ssl
+        # skip_version_check: false is the default and is not written
+        if skip_version_check:
+            zabbix[server_name]["skip_version_check"] = True
+        else:
+            zabbix[server_name].pop("skip_version_check", None)
         zabbix[server_name]["request_timeout"] = request_timeout
         # user_token: "off" is the default and is not written, so files
         # that never used it stay as they were.
@@ -528,6 +580,11 @@ async def server_edit(request: Request) -> Response:
             zabbix[server_name].pop("user_token", None)
         else:
             zabbix[server_name]["user_token"] = user_token
+        # problem_min_severity: empty = the default of [server] = key removed
+        if problem_min_severity:
+            zabbix[server_name]["problem_min_severity"] = problem_min_severity
+        else:
+            zabbix[server_name].pop("problem_min_severity", None)
         # timezone (issue #75): text field, blank = inherit = key removed
         # so the file never carries `timezone = ""`.
         if timezone_name:
@@ -562,17 +619,36 @@ async def server_edit(request: Request) -> Response:
             zabbix[server_name].pop("username", None)
             zabbix[server_name].pop("password", None)
 
+        # The entry as it will be stored has to be one the loader takes: the
+        # create form checks the URL this way, the edit form did not, and a
+        # typing error in the URL was stored, reported as "updated", and the
+        # reload that follows dropped the running Zabbix server.
+        try:
+            from zabbix_mcp.config import _parse_zabbix_server
+            _table = zabbix[server_name]
+            _parse_zabbix_server(new_name, _table.unwrap() if hasattr(_table, "unwrap") else dict(_table))
+        except Exception as exc:
+            return _invalid(f"Not saved: {exc}")
+
         if renamed:
-            # tomlkit has no rename — copy the table data into a new entry
-            # and delete the old one. Preserves all keys (including any
-            # extras like ssl_cert that the form doesn't expose).
-            import tomlkit
-            old_table = zabbix[server_name]
-            new_table = tomlkit.table()
-            for k, v in dict(old_table).items():
-                new_table.add(k, v)
-            zabbix.add(new_name, new_table)
-            del zabbix[server_name]
+            # In place: the first [zabbix.*] table is the default server, so
+            # a renamed one must not move behind the others.
+            in_place = rename_table_header(doc, "zabbix", server_name, new_name)
+            if in_place is not None:
+                doc = in_place
+            else:
+                # Not written as [zabbix.<name>]: copy the data into a new
+                # entry and delete the old one. Preserves all keys (including
+                # any extras like ssl_cert that the form doesn't expose).
+                import tomlkit
+                old_table = zabbix[server_name]
+                new_table = tomlkit.table()
+                for k, v in dict(old_table).items():
+                    new_table.add(k, v)
+                # assignment, not add(): add() fails when the [zabbix.*]
+                # tables are not next to each other in the file
+                zabbix[new_name] = new_table
+                del zabbix[server_name]
 
             # Update tokens that explicitly reference the old name in
             # allowed_servers, so the rename doesn't silently break ACLs.
@@ -610,6 +686,7 @@ async def server_edit(request: Request) -> Response:
             details={"old_name": server_name, "new_name": new_name} if renamed else None,
             ip=client_ip,
         )
+        action_msg += _timeout_note(form.get("request_timeout"), request_timeout)
         return admin_app.flash_redirect("/servers", *admin_app.saved_message(action_msg, session.user))
     except Exception as e:
         logger.error("Failed to update server: %s", e)
@@ -640,6 +717,15 @@ def _server_doc(config_path) -> dict:
         return load_config_document(config_path)
     except Exception:  # noqa: BLE001
         return {}
+
+
+def _global_min_severity(doc) -> str:
+    """[server].problem_min_severity as it stands in the file ("" when none)."""
+    try:
+        from zabbix_mcp.config import shown_min_severity
+        return shown_min_severity((doc.get("server", {}) or {}).get("problem_min_severity", ""), allow_off=False)
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _allow_user_token(doc) -> bool:
@@ -757,7 +843,7 @@ async def server_test(request: Request) -> Response:
         doc = load_config_document(admin_app.config_path)
         saved = dict(doc.get("zabbix", {}).get(server_name, {}) or {})
     except Exception:
-        pass
+        logger.debug("Test connection: the saved config of '%s' could not be read", server_name, exc_info=True)
 
     if saved.get("legacy_auth"):
         # Explicit legacy entry: password login, version-locked in the probe.

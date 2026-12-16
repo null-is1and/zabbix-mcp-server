@@ -95,7 +95,7 @@ def _list_registered_clients(admin_app) -> list[dict]:
                     if str(getattr(rt, "client_id", "")) == cid
                 )
             except Exception:
-                pass
+                pass  # the counts are informational: they stay 0
 
         rows.append({
             "id": cid,
@@ -125,6 +125,16 @@ async def oauth_clients_list(request: Request) -> Response:
 
     oauth_enabled = bool(getattr(admin_app.config.oauth, "enabled", False))
     clients = _list_registered_clients(admin_app)
+    # What the file says, when it is not what is running: the switch takes a
+    # restart either way, and the page says which way it is waiting.
+    file_enabled = oauth_enabled
+    try:
+        from zabbix_mcp.admin.config_writer import load_config_document
+        from zabbix_mcp.config import parse_bool
+        _oauth = load_config_document(admin_app.config_path).get("oauth") or {}
+        file_enabled = parse_bool(_oauth.get("enabled", False), False) is True
+    except Exception:  # noqa: BLE001 - the page still shows what is running
+        logger.debug("oauth_clients_list: config.toml could not be read", exc_info=True)
 
     return admin_app.render("oauth_clients/list.html", request, {
         "active": "oauth-clients",
@@ -134,6 +144,9 @@ async def oauth_clients_list(request: Request) -> Response:
         "public_url": (getattr(admin_app.config.server, "public_url", "") or "").rstrip("/"),
         "can_revoke": session.role in ("admin", "operator"),
         "can_enable": session.role == "admin",
+        "oauth_waits_for_restart": file_enabled != oauth_enabled,
+        # a switch-off that waits for the restart can still be taken back
+        "can_keep_on": session.role == "admin" and oauth_enabled and not file_enabled,
     })
 
 
@@ -144,7 +157,7 @@ _SCOPE_DESCRIPTIONS: dict[str, str] = {
     "alerts":          "Read action definitions, alerts, media types, scripts.",
     "users":           "Read or modify Zabbix users, groups, roles, MFA. High privilege.",
     "administration":  "Read or modify housekeeping, proxies, audit log, server settings. High privilege.",
-    "extensions":      "Server-side analytics: graph_render, anomaly_detect, capacity_forecast, problem_active_get, report_generate, health_check.",
+    "extensions":      "Server-side analytics: graph_render, anomaly_detect, capacity_forecast, problem_active_get, problem_history_get, report_generate, health_check.",
 }
 
 
@@ -589,6 +602,134 @@ async def oauth_enable(request: Request) -> Response:
         "restart to activate it (the 'Restart needed' badge in the header, or "
         "sudo systemctl restart zabbix-mcp-server).",
         flash_type="warning",
+    )
+
+
+def _authenticated_without_oauth(config_path: str, doc) -> bool:
+    """Whether the next start finds a token to authenticate with, decided as
+    the server decides it there: by the tokens its token store loads from
+    [tokens.*] and by the resolved [server].auth_token. A [tokens.x] section
+    is not a token yet (no token_hash, or one the loader fails on and drops
+    every token), and auth_token = "${VAR}" is none while VAR is empty. A
+    revoked or expired token counts, as it does for the server."""
+    from zabbix_mcp.token_store import TokenStore
+    store = TokenStore()
+    try:
+        tokens_raw = doc.get("tokens", {})
+        if tokens_raw:
+            store.load_from_config(tokens_raw)
+    except Exception as exc:
+        # the server logs it and goes on without a token
+        logger.warning("oauth_disable: [tokens.*] does not load: %s", exc)
+    if store.token_count > 0:
+        return True
+    try:
+        from zabbix_mcp.config import load_config
+        return bool(str(load_config(config_path).server.auth_token or "").strip())
+    except Exception as exc:
+        # a file the server does not start from holds no authentication
+        logger.warning("oauth_disable: config does not load: %s", exc)
+        return False
+
+
+async def oauth_disable(request: Request) -> Response:
+    """POST /oauth-clients/disable -- the way back from ``oauth_enable``:
+    ``[oauth].enabled = false``. Nothing else is touched: the public URL,
+    the registered clients and their settings stay in the file, so switching
+    it on again finds everything as it was."""
+    admin_app = request.app.state.admin_app
+    session = admin_app.require_auth(request)
+    if not session:
+        return RedirectResponse("/login", status_code=303)
+    if session.role != "admin":
+        return admin_app.flash_redirect(
+            "/oauth-clients", "Only the admin role can change OAuth settings.", flash_type="danger")
+    if not TOMLKIT_AVAILABLE:
+        return admin_app.flash_redirect(
+            "/oauth-clients", "Cannot edit config: tomlkit not installed.", flash_type="danger")
+    try:
+        from zabbix_mcp.admin.config_writer import load_config_document, save_config_document
+        doc = load_config_document(admin_app.config_path)
+        oauth = doc.get("oauth")
+        if oauth is None or not oauth.get("enabled"):
+            return admin_app.flash_redirect("/oauth-clients", "OAuth is already switched off in config.toml.", "warning")
+        # OAuth as the only authentication: without it the next start either
+        # serves the MCP endpoint to anybody ([server].require_auth off) or
+        # does not start at all (require_auth on). What the file holds is
+        # what the next start reads.
+        if not _authenticated_without_oauth(admin_app.config_path, doc):
+            return admin_app.flash_redirect(
+                "/oauth-clients",
+                "Not switched off: OAuth is the only authentication of this server (there is no MCP token). "
+                "Without it the MCP endpoint would accept requests WITHOUT authentication after the next "
+                "restart, or the server would not start ([server].require_auth). Create an MCP token on "
+                "the Tokens page first.",
+                flash_type="danger")
+        oauth["enabled"] = False
+        save_config_document(admin_app.config_path, doc)
+    except Exception as exc:
+        logger.exception("oauth_disable: failed to write config")
+        return admin_app.flash_redirect("/oauth-clients", f"Could not save config: {exc}", flash_type="danger")
+
+    write_audit("oauth.disable", user=session.user,
+                ip=request.client.host if request.client else "unknown")
+    # As for switching it on: the endpoints are built when the server
+    # starts, so they answer until it is restarted.
+    admin_app.apply_config(user=session.user)
+    return admin_app.flash_redirect(
+        "/oauth-clients",
+        "OAuth is switched off in config.toml. Its endpoints, and the access of every OAuth client, "
+        "stop when the server restarts (the 'Restart needed' badge in the header, or "
+        "sudo systemctl restart zabbix-mcp-server). MCP tokens are not affected. The registered "
+        "clients are kept for when OAuth is switched on again.",
+        flash_type="warning",
+    )
+
+
+async def oauth_keep_on(request: Request) -> Response:
+    """POST /oauth-clients/keep-on -- takes back a switch-off that waits for
+    the restart: ``[oauth].enabled = true`` again, nothing else is touched.
+    Only while the running server still has OAuth on; a server without it
+    is switched on with the form of ``oauth_enable``, which asks for the
+    public URL."""
+    admin_app = request.app.state.admin_app
+    session = admin_app.require_auth(request)
+    if not session:
+        return RedirectResponse("/login", status_code=303)
+    if session.role != "admin":
+        return admin_app.flash_redirect(
+            "/oauth-clients", "Only the admin role can change OAuth settings.", flash_type="danger")
+    if not TOMLKIT_AVAILABLE:
+        return admin_app.flash_redirect(
+            "/oauth-clients", "Cannot edit config: tomlkit not installed.", flash_type="danger")
+    if not getattr(admin_app.config.oauth, "enabled", False):
+        return admin_app.flash_redirect(
+            "/oauth-clients", "OAuth is not running: switch it on with the form on this page.", "warning")
+    try:
+        from zabbix_mcp.admin.config_writer import load_config_document, save_config_document
+        from zabbix_mcp.config import parse_bool
+        doc = load_config_document(admin_app.config_path)
+        oauth = doc.get("oauth")
+        if oauth is None:
+            import tomlkit
+            oauth = tomlkit.table()
+            doc["oauth"] = oauth
+        if parse_bool(oauth.get("enabled", False), False) is True:
+            return admin_app.flash_redirect("/oauth-clients", "OAuth is already switched on in config.toml.", "warning")
+        oauth["enabled"] = True
+        save_config_document(admin_app.config_path, doc)
+    except Exception as exc:
+        logger.exception("oauth_keep_on: failed to write config")
+        return admin_app.flash_redirect("/oauth-clients", f"Could not save config: {exc}", flash_type="danger")
+
+    write_audit("oauth.keep_on", user=session.user,
+                ip=request.client.host if request.client else "unknown")
+    admin_app.apply_config(user=session.user)
+    return admin_app.flash_redirect(
+        "/oauth-clients",
+        "OAuth stays switched on: config.toml says on again, as the running server does. "
+        "The OAuth clients keep working across a restart.",
+        flash_type="success",
     )
 
 

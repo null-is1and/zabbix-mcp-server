@@ -332,7 +332,7 @@ async def template_create(request: Request) -> Response:
         try:
             file_path.unlink()
         except OSError:
-            pass
+            pass  # already gone or not removable: the error above is the one reported
         return admin_app.render("report_templates/edit.html", request, {
             "active": "templates",
             "create_mode": True,
@@ -358,7 +358,8 @@ async def template_edit(request: Request) -> Response:
     custom = _get_custom_templates(admin_app.config_path)
     tmpl = next((t for t in custom if t["id"] == template_id), None)
     if not tmpl:
-        return RedirectResponse("/templates", status_code=303)
+        return admin_app.flash_redirect(
+            "/templates", "That report template does not exist (any more). These are the templates there are.", "warning")
 
     tmpl_file = tmpl["template_file"]
     file_path = Path(tmpl_file) if tmpl_file.startswith("/") else TEMPLATE_DIR / tmpl_file
@@ -456,7 +457,7 @@ async def template_edit(request: Request) -> Response:
                 try:
                     moved_to.unlink()
                 except OSError:
-                    pass
+                    pass  # already gone or not removable: the error above is the one reported
                 return _again(f"Not saved: config.toml could not be updated ({e.__class__.__name__}: {e}).")
             return admin_app.flash_redirect(
                 f"/templates/{template_id}",

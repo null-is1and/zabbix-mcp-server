@@ -145,7 +145,6 @@ sudo ./deploy/install.sh [COMMAND] [OPTIONS]
 | `/etc/zabbix-mcp/templates/` | Custom report templates |
 | `/etc/zabbix-mcp/state/` | Update-check cache (`version-cache.json`), created on first use |
 | `/etc/logrotate.d/zabbix-mcp` | Logrotate config (`/etc/logrotate.d/zabbix-mcp-server` before v1.42; moved by the next install or update, because that path belongs to the Zabbix 8.0 package of the same name) |
-| `/etc/sudoers.d/zabbix-mcp-server` | Sudoers rule for admin portal restart |
 
 ### Data directory
 
@@ -261,7 +260,9 @@ For advanced users who want full control:
 # Create venv
 python3 -m venv /opt/zabbix-mcp/venv
 
-# Install
+# Install from PyPI (since v1.48; "zabbix-mcp-server[reporting]" adds PDF reports)
+/opt/zabbix-mcp/venv/bin/pip install zabbix-mcp-server
+# ... or from a checkout of the repository
 /opt/zabbix-mcp/venv/bin/pip install /path/to/zabbix-mcp-server
 
 # Run
@@ -336,8 +337,9 @@ The admin portal provides a web-based interface for managing MCP tokens, users, 
 [admin]
 enabled = true
 port = 9090
-host = "127.0.0.1"
 ```
+
+The portal listens on the address of `[server].host` (it shares host and TLS with the MCP port); there is no `[admin].host`, and one written there is ignored. With `[server].host = "0.0.0.0"` the portal is reachable from the network on port 9090: limit it with a firewall rule on that port, or bind `[server].host` to one address.
 
 **First-time setup:**
 

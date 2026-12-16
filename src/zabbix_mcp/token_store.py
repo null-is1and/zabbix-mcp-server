@@ -25,12 +25,12 @@ import contextvars
 import re
 import hashlib
 import hmac
-import json
 import logging
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from ipaddress import ip_address, ip_network
+from collections.abc import Mapping
 from typing import Any
 
 from mcp.server.auth.provider import AccessToken
@@ -195,6 +195,9 @@ class TokenInfo:
     # read-only token may do only when allowed here, without any other write.
     allow_report: bool = True
     allow_report_email: bool = False
+    # When the portal created the token (ISO 8601, UTC); None for a token
+    # written by hand. Shown on the token's page, nothing else reads it.
+    created_at: str | None = None
     # Zone this token's caller lives in (issue #75): ``<field>_local``
     # renderings and zone-less date inputs use it. Wins over the Zabbix
     # entry's and ``[server]``'s ``timezone``. None = inherit.
@@ -253,10 +256,30 @@ class TokenStore:
         new_tokens: dict[str, TokenInfo] = {}
         new_by_id: dict[str, TokenInfo] = {}
 
+        # What is not a table is not a token. The callers used to build
+        # {k: dict(v)} first, which raised on a stray `foo = "x"` under
+        # [tokens] (or on tokens = "x") and left the store without any token:
+        # at start the server then ran without authentication.
+        if not isinstance(tokens_config, Mapping):
+            logger.error("[tokens] is %s, not a table of tokens: no token is loaded from it",
+                         type(tokens_config).__name__)
+            tokens_config = {}
+
         for token_id, cfg in tokens_config.items():
+            if not isinstance(cfg, Mapping):
+                logger.warning("[tokens].%s is %s, not a token table; skipping",
+                               token_id, type(cfg).__name__)
+                continue
             token_hash = cfg.get("token_hash", "")
             if not token_hash:
                 logger.warning("Token '%s' has no token_hash, skipping", token_id)
+                continue
+            if not isinstance(token_hash, str):
+                # token_hash = 0x1234 / 1234 / true: one entry like that raised
+                # here and dropped every token - at start the server then ran
+                # without authentication, a reload kept a revoked token valid
+                logger.warning("Token '%s' has token_hash=%r, which is not a string; skipping",
+                               token_id, token_hash)
                 continue
 
             # Parse allowed_ips: accept string (newline/comma separated) or list
@@ -352,6 +375,7 @@ class TokenStore:
                 allow_raw_json=allow_raw_json_val,
                 allow_report=allow_report_val,
                 allow_report_email=allow_report_email_val,
+                created_at=(str(cfg.get("created_at")) if cfg.get("created_at") else None),
                 timezone=tz_val,
             )
 

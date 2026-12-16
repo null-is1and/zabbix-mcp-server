@@ -91,15 +91,14 @@ try:
                 req.add_header("Origin", origin)
                 req.add_header("Referer", origin + "/")
             except Exception:
-                pass
+                pass  # no usable URL on the request: it goes without Origin / Referer
         return _orig_urlopen(req, *args, **kwargs)
 
     _zb_api_mod.ul.urlopen = _patched_urlopen
 except Exception:
-    pass
+    pass  # zabbix_utils without this internal: requests go out with the library's own headers
 
 from zabbix_mcp.config import AppConfig, ZabbixServerConfig
-from zabbix_mcp.secret_mask import guard_secrets
 
 logger = logging.getLogger("zabbix_mcp.client")
 
@@ -130,6 +129,12 @@ rate_limit_counted: "_contextvars.ContextVar[bool]" = _contextvars.ContextVar(
 
 class CallerTokenRequired(ValueError):
     """The Zabbix server takes the caller's own Zabbix API token and the request did not bring a usable one."""
+
+
+class RedirectedError(ConnectionError):
+    """Zabbix answered the API call with a redirect. Nothing was applied and
+    the credential was not sent on: the call is neither repeated nor reported
+    as a call with an unknown outcome."""
 
 
 class UnknownOutcomeError(Exception):
@@ -225,6 +230,16 @@ def _newer_than_library(exc: BaseException) -> bool:
     return (major, minor) > tuple(int(x) for x in str(__max_supported__).split("."))
 
 
+def _redirect_target(url: str) -> str:
+    """scheme://host[:port] of *url* for an error message (no path, no query)."""
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(url)
+        return f"{parts.scheme}://{parts.netloc}" if parts.netloc else "another address"
+    except ValueError:
+        return "another address"
+
+
 class ClientManager:
     """Manages connections to multiple Zabbix servers with lazy connect and auto-reconnect.
 
@@ -241,6 +256,8 @@ class ClientManager:
         self._config = config
         self._clients: dict[str, ZabbixAPI] = {}
         self._versions: dict[str, str] = {}
+        # when asking a server for its version last failed (monotonic seconds)
+        self._version_probe_failed: dict[str, float] = {}
         # Zone Zabbix itself reports for a server (issue #75), cached per
         # server: the API user's own zone, else the frontend default.
         # "" = Zabbix had nothing explicit (user "default", frontend
@@ -546,7 +563,16 @@ class ClientManager:
             raise ValueError("No Zabbix servers configured")
         return default
 
-    @guard_secrets
+    def _masks_secrets(self) -> bool:
+        """Whether the answer of the call that is about to be made has its
+        credentials masked: ``[server].mask_secrets`` is on (off by default,
+        read at each call so a reload applies) and the call is not one the
+        server makes for its own work (zabbix_mcp/secret_mask.py)."""
+        if not getattr(getattr(self._config, "server", None), "mask_secrets", False):
+            return False
+        from zabbix_mcp import secret_mask
+        return not secret_mask.is_internal()
+
     def call_with_session(self, server: str, method: str, params: Any, sessionid: str) -> Any:
         """Execute a Zabbix API call authenticated with an arbitrary session id.
 
@@ -566,6 +592,11 @@ class ClientManager:
         argument from the caller (typically the value returned by a
         prior ``user.login`` call).
         """
+        if self._masks_secrets():
+            # [server].mask_secrets, as in call()
+            from zabbix_mcp import secret_mask
+            return secret_mask.guarded(
+                method, params, lambda: self.call_with_session(server, method, params, sessionid))
         import json as _json
         import urllib.request as _urllib_request
         srv = self.get_server_config(server)
@@ -606,11 +637,12 @@ class ClientManager:
         # into the body params for that method; for everything else
         # we still forward it as a Bearer header.
         headers = {"Content-Type": "application/json-rpc"}
+        bearer = None
         if method != "user.checkAuthentication" and not auth_in_body:
-            headers["Authorization"] = f"Bearer {sessionid}"
+            bearer = f"Bearer {sessionid}"
         if method in ("user.login", "apiinfo.version"):
             # Zabbix refuses these two when they come with credentials
-            headers.pop("Authorization", None)
+            bearer = None
             request.pop("auth", None)
             body = _json.dumps(request).encode("utf-8")
         # The same browser-shaped headers the shared connection sends (see
@@ -631,10 +663,26 @@ class ClientManager:
         except Exception:  # noqa: BLE001 - the call goes out without them
             pass
         req = _urllib_request.Request(url, data=body, headers=headers)
+        if bearer:
+            # Not a header that follows a redirect: urllib sends a request's
+            # ordinary headers on to wherever a 301/302/303 points, another
+            # host included. The credential here is a caller's own session or
+            # API token, and it is for the Zabbix at this URL only (a login
+            # page of an SSO or a WAF in front of Zabbix answers with such a
+            # redirect).
+            req.add_unredirected_header("Authorization", bearer)
         # the same rule as _connect: 0 (or nothing) is the 300 s default. urllib reads
         # timeout=0 as "do not wait at all" and fails before the request is sent.
         timeout = getattr(srv, "request_timeout", 300) or 300
         with _urllib_request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            final_url = resp.geturl() if hasattr(resp, "geturl") else None
+            if isinstance(final_url, str) and final_url.split("#")[0] != url:
+                # the answer is somebody else's page, not Zabbix's JSON
+                raise RedirectedError(
+                    f"Zabbix server '{server}' answered {method} with a redirect to "
+                    f"{_redirect_target(final_url)} instead of an API answer. The credential of this call "
+                    f"was not sent there. Check [zabbix.{server}].url: it has to be the address the Zabbix "
+                    f"API answers on directly (no login page or SSO in front of api_jsonrpc.php).")
             data = _json.loads(resp.read().decode("utf-8"))
         if "error" in data:
             err = data["error"]
@@ -649,7 +697,6 @@ class ClientManager:
             })
         return data.get("result")
 
-    @guard_secrets
     def call(self, server: str, method: str, params: Any) -> Any:
         """Execute a Zabbix API call with rate limiting and auto-reconnect.
 
@@ -670,7 +717,20 @@ class ClientManager:
           Without this retry the cached broken client kept poisoning
           every subsequent call until process restart - reported as
           "validation flaky / sometimes OK sometimes fails".
+
+        Every tool gets its data here (the generated tools,
+        zabbix_raw_api_call, the extension tools, the resources), so this
+        is the one place ``[server].mask_secrets`` is applied. With the
+        option off, which is the default, the answer of Zabbix is handed
+        on as it is: the same object, nothing copied, nothing looked at.
         """
+        if self._masks_secrets():
+            # The credentials in the answer are masked and a write that
+            # carries the marker is refused (zabbix_mcp/secret_mask.py).
+            # guarded() makes the call itself by calling this method again,
+            # marked as its own, so the second time it runs the lines below.
+            from zabbix_mcp import secret_mask
+            return secret_mask.guarded(method, params, lambda: self.call(server, method, params))
         import ssl
         if str(method).lower() == "user.logout":
             # This path signs every call with the server's own credentials, so
@@ -810,9 +870,27 @@ class ClientManager:
             params = dict(params or {})
             if not params.get("sessionid"):
                 params.setdefault("token", token)
+        failed_at = self._version_probe_failed.get(server)
+        if server not in self._versions and (failed_at is None or time.monotonic() - failed_at > 30):
+            # Where the token goes depends on the release (the body before
+            # 6.4, the header from then on) and an unknown release gets the
+            # header. The version is known once a generic tool was called, but
+            # not after a start while Zabbix was down when the first call is a
+            # resource or an extension tool: a Zabbix 5.4-6.2 then answered a
+            # valid token with "Not authorized". apiinfo.version carries no
+            # credential, so asking costs nobody's identity.
+            try:
+                version = self.call_with_session(server, "apiinfo.version", {}, "")
+                if isinstance(version, str) and version:
+                    self._versions[server] = version
+                    self._version_probe_failed.pop(server, None)
+            except Exception:  # noqa: BLE001 - the call below reports what is wrong
+                # Not asked again for half a minute: with Zabbix down or slow,
+                # every call would otherwise wait for request_timeout twice.
+                self._version_probe_failed[server] = time.monotonic()
         try:
             return self.call_with_session(server, method, params, token)
-        except urllib.error.HTTPError:
+        except (urllib.error.HTTPError, RedirectedError):
             raise
         except urllib.error.URLError as e:
             reason = getattr(e, "reason", None)

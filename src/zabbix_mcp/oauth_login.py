@@ -136,7 +136,8 @@ def _verify_admin_user(config: Any, username: str, password: str) -> tuple[bool,
         # the same work whether the user exists or not (no timing tells the names)
         if not verify_password_timed(password, str((user or {}).get("password_hash", "")) or None):
             return False, "", None
-        if user is None or user.get("disabled"):
+        from zabbix_mcp.config import user_disabled
+        if user is None or user_disabled(user):
             return False, "", None
         timezone = _valid_timezone_or_none(user.get("timezone"))
         if user.get("timezone") and timezone is None:
@@ -201,7 +202,7 @@ _SCOPE_LABELS: dict[str, tuple[str, str]] = {
     "alerts":         ("Alerts & actions", "Read action definitions, alert history, media types, scripts."),
     "users":          ("Users & roles", "Read or modify Zabbix user accounts, groups, roles, MFA. High-privilege - decline unless the client really needs it."),
     "administration": ("Administration", "Read or modify housekeeping, proxies, audit log, maintenance windows, server settings. High-privilege."),
-    "extensions":     ("Extension tools", "Run server-side analytics: graph_render, anomaly_detect, capacity_forecast, problem_active_get, report_generate, health_check."),
+    "extensions":     ("Extension tools", "Run server-side analytics: graph_render, anomaly_detect, capacity_forecast, problem_active_get, problem_history_get, report_generate, health_check."),
 }
 
 

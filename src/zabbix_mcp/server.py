@@ -19,7 +19,6 @@
 
 import asyncio
 import base64
-import hashlib
 import hmac
 import inspect
 import json
@@ -39,18 +38,14 @@ from typing import Annotated, Any, Optional
 from pydantic import Field
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.server.mcpserver.utilities import func_metadata as _fm_module
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import (
     CallToolResult,
-    CreateTaskResult,
     Icon,
-    ListToolsRequest,
-    ListToolsResult,
+    ImageContent,
     ResourceLink,
-    ServerResult,
     TextContent,
     ToolAnnotations,
     ToolExecution,
@@ -69,7 +64,7 @@ from zabbix_mcp.api.contracts import (
 from zabbix_mcp.api import schema_constraints as _sc
 from zabbix_mcp.api import trigger_expressions
 from zabbix_mcp.api.schema_constraints import schema_extra
-from zabbix_mcp.api.types import MethodDef, ParamDef
+from zabbix_mcp.api.types import MethodDef
 from zabbix_mcp.api.versions import deprecated_reason, parse_version, unavailable_reason
 from zabbix_utils.exceptions import APIRequestError
 from zabbix_mcp.client import ClientManager, RateLimitError, ReadOnlyError, UnknownOutcomeError
@@ -397,6 +392,22 @@ _RELATIVE_TIME_RE = re.compile(r"^now(?:\s*([+-])\s*(\d+)\s*([smhdwMy]))?(?:\s*/
 _RANGE_END_FIELDS: frozenset[str] = frozenset({
     "time_till", "period_to", "active_till", "lastChangeTill",
 })
+
+
+def _validation_summary(exc: Exception) -> str:
+    """What a failed model validation was about, without the values it refused."""
+    errors = getattr(exc, "errors", None)
+    if not callable(errors):
+        return type(exc).__name__
+    try:
+        found = errors(include_input=False, include_url=False, include_context=False)
+    except Exception:  # noqa: BLE001 - not a pydantic error after all
+        return type(exc).__name__
+    parts = []
+    for e in found[:8]:
+        where = ".".join(str(x) for x in e.get("loc", ())) or "(entry)"
+        parts.append(f"{where}: {e.get('type', 'invalid')}")
+    return "; ".join(parts) or type(exc).__name__
 
 
 def _shift_datetime(dt: datetime, amount: int, unit: str) -> datetime:
@@ -739,14 +750,12 @@ def _normalize_nested_interfaces(params: dict[str, Any]) -> dict[str, Any]:
     if "interfaces" not in params or not isinstance(params["interfaces"], list):
         return params
 
-    changed = False
     for iface in params["interfaces"]:
         if not isinstance(iface, dict) or "type" not in iface:
             continue
         new_val = _resolve_enum_value(iface["type"], _INTERFACE_TYPES)
         if new_val is not iface["type"]:
             iface["type"] = new_val
-            changed = True
 
     return params
 
@@ -760,14 +769,12 @@ def _normalize_nested_dchecks(params: dict[str, Any]) -> dict[str, Any]:
     if "dchecks" not in params or not isinstance(params["dchecks"], list):
         return params
 
-    changed = False
     for check in params["dchecks"]:
         if not isinstance(check, dict) or "type" not in check:
             continue
         new_val = _resolve_enum_value(check["type"], _DCHECK_TYPES)
         if new_val is not check["type"]:
             check["type"] = new_val
-            changed = True
 
     return params
 
@@ -1279,11 +1286,16 @@ def _resolve_source_file(
             raise ValueError(
                 "source_file must be a regular file (security restriction)."
             )
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            content = fh.read()
-    except ValueError:
+        fh = os.fdopen(fd, "r", encoding="utf-8")
+    except BaseException:
+        # fd is still ours here: once os.fdopen has returned, fh owns it
         os.close(fd)
         raise
+    with fh:
+        try:
+            content = fh.read()
+        except UnicodeDecodeError:
+            raise ValueError("source_file is not UTF-8 text.") from None
     result = {**params, "source": content}
     del result["source_file"]
 
@@ -1703,6 +1715,15 @@ def _build_zabbix_params(
         return params
 
     # For get methods: build params dict from individual arguments
+    # ``output`` sent inside extra_params (the refusal of a misspelt key there
+    # suggests it) is the tool's own output parameter: the default compact
+    # fields below used to win over it and the fields asked for were silently
+    # left out. Taken over unless the typed parameter is sent as well.
+    _extra_in = args.get("extra_params")
+    if (isinstance(_extra_in, dict) and _extra_in.get("output") is not None
+            and "output" not in args and any(p.name == "output" for p in method_def.params)):
+        args["output"] = _extra_in["output"]
+        args["extra_params"] = {k: v for k, v in _extra_in.items() if k != "output"}
     params: dict[str, Any] = {}
     count_requested = False   # output="count"
     as_filter: dict[str, Any] = {}   # typed parameters that travel as filter keys
@@ -2032,6 +2053,28 @@ def _build_write_tools_set() -> frozenset[str]:
     return frozenset(auto | _WRITE_EXTENSION_TOOLS)
 
 
+# What the call check of each extension tool asks for: the tool_prefix /
+# tool_prefixes of its check_token_authorization. tools/list shows the tool
+# exactly when a call would pass that check. A tool that is not here takes
+# the scope from the method its argument names (action_prepare,
+# action_confirm, zabbix_raw_api_call) and is listed by the "extensions"
+# scope or its own name.
+_EXTENSION_CALL_SCOPES: dict[str, tuple[str, ...]] = {
+    "graph_render": ("graph",),
+    "anomaly_detect": ("host", "item", "trend"),
+    "capacity_forecast": ("host", "item", "trend"),
+    "item_threshold_search": ("item",),
+    "problem_active_get": ("problem",),
+    "problem_history_get": ("problem", "event"),
+    "host_status_get": ("host", "hostinterface", "problem", "trigger", "item"),
+    "hostgroup_overview_get": ("hostgroup", "host", "problem", "trigger"),
+    "infrastructure_summary_get": ("host", "hostgroup", "item", "trigger", "template", "problem"),
+    "item_history_summary_get": ("item", "history", "host"),
+    "report_generate": ("host", "item", "history", "trend", "event", "trigger"),
+    "health_check": (),
+}
+
+
 def _filter_tools_by_token(tools: list) -> list:
     """Trim a tools/list response to what the current token may actually call.
 
@@ -2042,9 +2085,10 @@ def _filter_tools_by_token(tools: list) -> list:
        the full catalog. Otherwise the scope list is expanded via
        ``_expand_tool_groups`` (groups -> prefixes), and only tools
        whose ``tool_name.rsplit("_", 1)[0]`` matches an allowed prefix
-       survive. Extension tools (which carry no underscore-separable
-       prefix) are matched by exact tool name plus an "extensions"
-       group shortcut.
+       survive. An extension tool is shown when the token holds every
+       scope its call check asks for (``_EXTENSION_CALL_SCOPES``); the
+       three whose scope depends on an argument are matched by exact
+       tool name plus an "extensions" group shortcut.
 
     2. **Read-only filter.** Tokens with ``read_only = true`` never
        see write tools (``*_create / *_update / *_delete``, the mass*
@@ -2080,7 +2124,12 @@ def _filter_tools_by_token(tools: list) -> list:
             continue
         # Extension tools: identified by the exact-name list in TOOL_GROUPS
         if t.name in extension_names:
-            if has_extensions_scope or t.name in allowed_prefixes:
+            needed = _EXTENSION_CALL_SCOPES.get(t.name)
+            if needed is not None:
+                # listed when the call would be authorized, not otherwise
+                if all(p in allowed_prefixes for p in needed):
+                    out.append(t)
+            elif has_extensions_scope or t.name in allowed_prefixes:
                 out.append(t)
             continue
         # Regular tools: prefix match (e.g. "host_create" -> "host")
@@ -2263,6 +2312,45 @@ def _report_download_base(config, transport: str) -> tuple[str | None, str | Non
         "server on (any scheme). Without it the server cannot know which address a "
         "link should point at. The report_uri resource link still works."
     )
+
+
+def _chart_store(config):
+    """The store behind chart links (see :func:`zabbix_mcp.charts.store_for`)."""
+    from zabbix_mcp.charts import store_for
+    return store_for(config)
+
+
+def _chart_output(config, asked: str | None, transport: str) -> tuple[str, str | None]:
+    """("image" | "url", base URL) for one graph_render call.
+
+    What the call asks for is either done or refused with the reason and
+    where it is switched on: a caller that asked for a link must not get
+    300 kB of base64 instead. A default from the configuration that cannot
+    be served falls back to the picture, which always works.
+    """
+    charts = getattr(config, "charts", None) if config is not None else None
+    explicit = (asked or "").strip().lower()
+    if explicit and explicit not in ("image", "url"):
+        raise ToolError('output must be "image" or "url".')
+    wanted = explicit or (getattr(charts, "default_output", "image") if charts else "image")
+    if wanted != "url":
+        return "image", None
+    if charts is None or not charts.links:
+        if not explicit:
+            return "image", None
+        raise ToolError(
+            "Chart links are switched off on this server ([charts].links = false in config.toml; "
+            "an administrator switches them on in the admin portal under Settings, Charts). "
+            "Call graph_render with output=\"image\" for the picture itself.")
+    base, reason = _report_download_base(config, transport)
+    if not base:
+        if not explicit:
+            return "image", None
+        raise ToolError(
+            (reason or "No chart URL can be built.").replace("report_uri resource link still works",
+                                                              "picture itself (output=\"image\") still works")
+            .replace("No download URL", "No chart URL"))
+    return "url", base
 
 
 def _default_server_for_caller(client_manager) -> str | None:
@@ -2571,6 +2659,73 @@ def _raise_if_extension_error(result: str, *, raw_json: bool = False, tz: tzinfo
     return _format_result(result, raw_json, tz=tz)
 
 
+def _graph_picture(rendered: str) -> tuple[dict[str, Any], str, str] | None:
+    """The answer of ``extensions.graph_render`` taken apart: what to say in
+    text, the MIME type and the base64 of the picture. None when *rendered*
+    is not a picture (an error object).
+
+    A base64 data URI inside the text of a tool result is text to a model:
+    it cannot look at it and pays for every character (a chart of 20 kB is
+    27 000 characters). As image content the client hands it over as a
+    picture (#121).
+    """
+    try:
+        answer = json.loads(rendered)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    image = answer.get("image") if isinstance(answer, dict) else None
+    if not isinstance(image, str) or not image.startswith("data:"):
+        return None
+    head, sep, encoded = image[len("data:"):].partition(";base64,")
+    if not sep or not head.startswith("image/") or not encoded:
+        return None
+    summary = {k: v for k, v in answer.items() if k != "image"}
+    summary["mime_type"] = head
+    summary["size_bytes"] = len(encoded) * 3 // 4 - encoded[-2:].count("=")
+    summary["image"] = "attached to this result as image content"
+    return summary, head, encoded
+
+
+def _oauth_client_from_config(cid: str, body: Any, default_scopes: list[str] | None = None) -> Any:
+    """One ``[oauth_clients.<id>]`` table as the client the provider keeps.
+
+    A block the server wrote at registration carries everything. One written
+    by hand (dynamic registration off, see docs/OAUTH.md) has what an operator
+    knows - a name, the redirect URIs - so the rest is filled in: the name of
+    the table is the client id, and a client without a secret is a public one
+    (``token_endpoint_auth_method = "none"``, PKCE is mandatory anyway).
+    Without them the block was skipped as malformed, or loaded and then
+    refused at /token with "Unsupported auth method: None".
+    """
+    from mcp.shared.auth import OAuthClientInformationFull
+    body = dict(body)
+    # Lift our own extension fields off the raw dict before handing it to the
+    # framework's pydantic model (which rejects unknown keys). Stored back as
+    # private attributes the provider reads off the client object.
+    allowed_ips = body.pop("allowed_ips", None) or []
+    access_ttl = body.pop("access_token_ttl_seconds", None)
+    refresh_ttl = body.pop("refresh_token_ttl_seconds", None)
+    if not body.get("client_id"):
+        body["client_id"] = cid
+    if not body.get("token_endpoint_auth_method"):
+        # with a secret: the method the registration of this server gives out
+        body["token_endpoint_auth_method"] = "client_secret_post" if body.get("client_secret") else "none"
+    if not str(body.get("scope") or "").strip():
+        # A block without a scope would be offered everything at /authorize.
+        # It gets what a client that registers itself gets: [oauth].default_scopes.
+        scopes = [str(s).strip().lower() for s in (default_scopes or []) if str(s).strip()]
+        if scopes and "*" not in scopes:
+            body["scope"] = " ".join(dict.fromkeys(scopes))
+    ci = OAuthClientInformationFull.model_validate(body)
+    if allowed_ips:
+        object.__setattr__(ci, "_allowed_ips", list(allowed_ips))
+    if access_ttl:
+        object.__setattr__(ci, "_access_ttl", int(access_ttl))
+    if refresh_ttl:
+        object.__setattr__(ci, "_refresh_ttl", int(refresh_ttl))
+    return ci
+
+
 def _truncate_result(result: Any, *, max_chars: int = _RESPONSE_MAX_CHARS) -> str:
     """Serialize *result* to JSON, truncating data before serialization so the
     output is always valid JSON.
@@ -2650,6 +2805,30 @@ def _truncate_result(result: Any, *, max_chars: int = _RESPONSE_MAX_CHARS) -> st
         "_max_size": max_chars,
     }
     return _dumps(summary)
+
+
+def _refuse_cut_export(api_method: str, result: Any, max_chars: int) -> None:
+    """An export above the response limit is not returned cut.
+
+    ``_truncate_result`` cuts a string at the limit and appends a note: for
+    an export that is half a YAML / XML / JSON document, which can neither
+    be imported nor read to its end, and it comes back as raw text where
+    an export under the limit is a JSON string. So nothing of it is
+    returned, and the error says how large it is and what to do. Under the
+    limit nothing changes.
+    """
+    if str(api_method).lower() != "configuration.export" or not isinstance(result, str):
+        return
+    # the size it would have in the answer (a JSON string, as under the limit)
+    size = len(json.dumps(result, indent=2, default=str, ensure_ascii=False))
+    if size <= max_chars:
+        return
+    raise ToolError(
+        f"The export is {size} characters and the server returns at most {max_chars} per answer "
+        "(response_max_chars), so it was not returned: an export cut in the middle cannot be imported. "
+        "Export fewer objects per call (one template or host at a time, by ID in 'options'), "
+        "try format \"json\" (usually smaller than yaml or xml), or have the operator raise "
+        "[server].response_max_chars in config.toml (200000 fits a medium template).")
 
 
 def _constrained_field(description: str, schema: dict[str, Any] | None = None):
@@ -2772,21 +2951,27 @@ def _unknown_arguments_message(
 _INPUT_VALUE_RE = re.compile(r"\s*\[?type=[a-z_]+, input_value=.*?, input_type=[A-Za-z_.]+\]?", re.S)
 
 
-def _argument_strings(value: Any, out: list[str], depth: int = 0) -> None:
-    """Every string and number in the arguments of a call, as text (bounded)."""
+def _argument_strings(value: Any, out: list[str], depth: int = 0) -> bool:
+    """Every string and number in the arguments of a call, as text (bounded).
+    False when the bound was reached and *out* does not hold all of them."""
     if depth > 6 or len(out) > 400:
-        return
+        return False
+    complete = True
     if isinstance(value, dict):
         for key, item in value.items():
-            _argument_strings(item, out, depth + 1)
+            complete = _argument_strings(item, out, depth + 1) and complete
     elif isinstance(value, (list, tuple, set)):
         for item in value:
-            _argument_strings(item, out, depth + 1)
+            complete = _argument_strings(item, out, depth + 1) and complete
     elif isinstance(value, str):
         if value:
             out.append(value)
     elif isinstance(value, (int, float)) and not isinstance(value, bool):
         out.append(str(value))
+    return complete
+
+
+_QUOTED_RE = re.compile(r"""(["'])(.+?)\1""")
 
 
 def _audit_error_text(error: BaseException, arguments: Any, keep: set[str]) -> str:
@@ -2797,13 +2982,33 @@ def _audit_error_text(error: BaseException, arguments: Any, keep: set[str]) -> s
     the argument, Zabbix quotes the object name. So the validator's quoted
     input is cut out, and every argument value that still occurs in the text
     is replaced by ``[argument]`` (names of configured Zabbix servers stay).
+
+    A message also quotes input that is no whole argument value: a tag out of
+    an imported document, a method name this server lowercased, a host name of
+    two letters. So what the message puts in quotes is looked at once more:
+    a quoted piece that is part of an argument (any case), or that is a short
+    argument as a whole, is replaced too - and every quoted piece when the
+    arguments were too many or too deep to collect.
     """
     text = _INPUT_VALUE_RE.sub("", str(error))
     values: list[str] = []
-    _argument_strings(arguments, values)
+    complete = _argument_strings(arguments, values)
     for value in sorted({v for v in values if len(v) >= 3 and v not in keep}, key=len, reverse=True):
         if value in text:
             text = text.replace(value, "[argument]")
+    lowered = {v.lower() for v in values}
+    haystack = "\x00".join(lowered)
+
+    def _quoted(match: re.Match) -> str:
+        inner = match.group(2)
+        if inner in keep or inner == "[argument]":
+            return match.group(0)
+        piece = inner.lower()
+        if not complete or piece in lowered or (len(piece) >= 3 and piece in haystack):
+            return f"{match.group(1)}[argument]{match.group(1)}"
+        return match.group(0)
+
+    text = _QUOTED_RE.sub(_quoted, text)
     text = " ".join(text.split())
     return text if len(text) <= 300 else text[:297] + "..."
 
@@ -3090,16 +3295,17 @@ def _server_instructions(
     if has("problem_active_get"):
         lines.append(
             "- \"What is wrong now\": problem_active_get. problem_get has the raw problems, "
-            "event_get the history including resolved ones."
+            + ("problem_history_get past and resolved ones."
+               if has("problem_history_get") else "event_get the history including resolved ones.")
         )
     lines += [
         "- history_get needs 'history' equal to the item's value_type; trend_get is for long periods.",
-        "- history_get (with itemids), problem_get, event_get, alert_get and auditlog_get return the "
-        "newest rows first unless a sort is given.",
-        "- Times go in as Unix time, ISO 8601 or relative (now-1h). Each answer names its time zone and "
-        "carries <field>_local next to Unix times.",
-        "- A list cut at the size limit ends with {\"_truncated\": true, \"_total_count\", \"_returned\"}: "
-        "narrow the call, do not treat it as complete.",
+        ("- history_get (with itemids), problem_get, event_get, alert_get and auditlog_get return the "
+         "newest rows first unless a sort is given."),
+        ("- Times go in as Unix time, ISO 8601 or relative (now-1h). Each answer names its time zone and "
+         "carries <field>_local next to Unix times."),
+        ("- A list cut at the size limit ends with {\"_truncated\": true, \"_total_count\", \"_returned\"}: "
+         "narrow the call, do not treat it as complete."),
         "- A refused call says which names or values are allowed: correct it, do not repeat it.",
     ]
     if writes:
@@ -3338,8 +3544,10 @@ def _make_tool_handler(
                 result = dict(result, _note=linkage_note)
             result = add_local_times(result, tz)
             _note = _left_out_note(method_def.api_method, params, zabbix_version) if method_def.read_only else None
+            _max_chars = _live_setting(config, "response_max_chars", response_max_chars)
+            _refuse_cut_export(method_def.api_method, result, _max_chars)
             return _format_result(
-                _truncate_result(result, max_chars=_live_setting(config, "response_max_chars", response_max_chars)),
+                _truncate_result(result, max_chars=_max_chars),
                 raw_json, tz=tz, note=_note)
 
         except ToolError:
@@ -3538,6 +3746,21 @@ def _register_tools(
         if _raw_err:
             raise ToolError(_raw_err)
 
+        # A read-only token does not get this tool in tools/list (it can send
+        # any method, _WRITE_EXTENSION_TOOLS), and the list is what the token
+        # may call: the same rule holds for a call by name, for a read method
+        # too. A read-only *server* is another matter: there the tool stays
+        # callable for reads and check_write below refuses the rest.
+        from zabbix_mcp.token_store import current_token_info as _current_token
+        _token = _current_token.get()
+        if _token is not None and bool(getattr(_token, "read_only", False)):
+            _dedicated = next((t for t, m in _TOOL_TO_METHOD.items() if m.lower() == str(method).lower()), None)
+            raise ToolError(
+                f"Token '{getattr(_token, 'name', '')}' is read-only: zabbix_raw_api_call can send any Zabbix API "
+                "method and is not available to a read-only token"
+                + (f". Use {_dedicated} for {method}." if _dedicated and _dedicated.endswith("_get")
+                   else ". Use the dedicated get tools."))
+
         server_name = server or _default_server_for_caller(client_manager)
         if not server_name:
             raise ToolError("No Zabbix server configured.")
@@ -3581,8 +3804,10 @@ def _register_tools(
                     sent = _keep_dates(params, sent)
             result = await asyncio.to_thread(client_manager.call, server_name, method, sent)
             result = add_local_times(result, tz)
+            _max_chars = _live_setting(config, "response_max_chars", response_max_chars)
+            _refuse_cut_export(method, result, _max_chars)
             return _format_result(
-                _truncate_result(result, max_chars=_live_setting(config, "response_max_chars", response_max_chars)),
+                _truncate_result(result, max_chars=_max_chars),
                 raw_json, tz=tz)
         except ToolError:
             raise
@@ -3608,7 +3833,8 @@ def _register_tools(
     # Health check tool
     async def health_check() -> str:
         """Check the health of the MCP server and its connections to Zabbix servers.
-        Returns the connectivity status of each configured Zabbix server."""
+        Returns the connectivity status of each configured Zabbix server; the
+        'name' of an entry is the value the 'server' parameter of the other tools takes."""
         results: dict[str, Any] = {
             "mcp_server": "ok",
             "zabbix_servers": {},
@@ -3625,6 +3851,8 @@ def _register_tools(
                     if unavailable_reason(api_method, version)
                 )
                 results["zabbix_servers"][label] = {
+                    # the value the 'server' parameter of every tool takes
+                    "name": name,
                     "status": "ok",
                     "zabbix_version": version,
                     "timezone": zone_name(tz),
@@ -3640,7 +3868,7 @@ def _register_tools(
                 # What kind of failure (name resolution, TLS, timeout, credentials, ...)
                 # as the health check sees it; never the message, which can name
                 # hosts and paths.
-                entry: dict[str, Any] = {"status": "error"}
+                entry: dict[str, Any] = {"name": name, "status": "error"}
                 monitor = getattr(config, "_health_monitor", None) if config is not None else None
                 if monitor is not None:
                     try:
@@ -3665,7 +3893,7 @@ def _register_tools(
     from zabbix_mcp.api.extensions import (
         ITEM_THRESHOLD_UNSUPPORTED, item_threshold_unsupported,
         graph_render, anomaly_detect, capacity_forecast, item_threshold_search,
-        problem_active_get, host_status_get, hostgroup_overview_get,
+        problem_active_get, problem_history_get, host_status_get, hostgroup_overview_get,
         infrastructure_summary_get, item_history_summary_get,
     )
 
@@ -3675,12 +3903,20 @@ def _register_tools(
         period: Annotated[Optional[str], _period_field("Time period (default: '1h')", schema_constraints)] = "1h",
         width: Annotated[Optional[int], Field(description="Image width in pixels, 100-4096 (default: 800)")] = 800,
         height: Annotated[Optional[int], Field(description="Image height in pixels, 50-2048 (default: 200)")] = 200,
+        output: Annotated[Optional[str], _constrained_field(
+            "'image' (default): the PNG as image content of the answer (with raw_json=true as a base64 data URI in JSON). 'url': the PNG is stored on "
+            "the MCP server and the answer is a link to it, to show the user or embed as an image; "
+            "only when the server has chart links switched on. Omit to use the server's default.",
+            {"type": "string", "enum": ["image", "url"]} if schema_constraints else None)] = None,
         server: Annotated[Optional[str], Field(description=server_desc)] = None,
         raw_json: Annotated[bool, Field(description=_RAW_JSON_PARAM_DESC)] = False,
-    ) -> str:
-        """Render a Zabbix graph as a PNG image. Returns a base64-encoded data URI
-        that multimodal AI models can display and interpret directly. Use graph_get
-        to find graph IDs first."""
+    ) -> str | CallToolResult:
+        """Render a Zabbix graph as a PNG image. By default the picture comes back as
+        image content (a client that shows images passes it to the model as a picture),
+        next to a short text with the graph ID, the period and the size; with
+        output='url' (when the server allows it) the answer is a link to the stored PNG
+        instead, which keeps the picture out of the conversation. Use graph_get to
+        find graph IDs first."""
         _raw_err = _check_raw_json_allowed(bool(raw_json))
         if _raw_err:
             raise ToolError(_raw_err)
@@ -3688,10 +3924,80 @@ def _register_tools(
         _auth_err = check_token_authorization(srv, tool_prefix="graph")
         if _auth_err:
             raise ToolError(_auth_err)
-        return _raise_if_extension_error(await asyncio.to_thread(
+        _mode, _base = _chart_output(config, output, transport)
+        _store = None
+        if _mode == "url":
+            from zabbix_mcp.token_store import current_token_info
+            from zabbix_mcp.usage import caller_of
+            _cid, _label, _kind = caller_of(current_token_info.get())
+
+            def _store(png: bytes, meta: dict) -> dict:
+                charts = config.charts
+                _dropped: list = []
+                entry = _chart_store(config).put(
+                    png, ttl_s=(charts.link_ttl or None), max_charts=charts.max_charts,
+                    dropped=_dropped, created_by=_label, created_kind=_kind, owner=_cid, **meta)
+                # who put which graph behind a link, and until when; never the
+                # id, which is the credential of the link
+                try:
+                    from zabbix_mcp.admin.audit_writer import write_audit
+                    from zabbix_mcp.token_store import current_client_ip
+                    write_audit(action="chart.stored", user=_label, target_type="chart",
+                                target_id=entry.id[:8] + "...", ip=current_client_ip.get() or "",
+                                details={"server": meta.get("server", ""), "graphid": meta.get("graphid", ""),
+                                         "period": meta.get("period", ""), "size_bytes": entry.size,
+                                         "expires": "never" if entry.expires is None
+                                         else int(entry.expires - entry.created),
+                                         **({"replaced_links": len(_dropped)} if _dropped else {})})
+                except Exception:  # noqa: BLE001 - the audit row must not fail the call
+                    logger.debug("chart.stored could not be written to the audit log", exc_info=True)
+                answer = {
+                    "url": f"{_base}/charts/{entry.id}.png",
+                    "mime_type": "image/png",
+                    "size_bytes": entry.size,
+                }
+                if entry.expires is None:
+                    answer["expires"] = "never"
+                    answer["note"] = (
+                        "The chart is stored on the MCP server and the link works until an "
+                        "administrator deletes it. Show the user the url or embed it as an image.")
+                else:
+                    from zabbix_mcp.charts import span_text as _span_text
+                    answer["expires_in_s"] = int(entry.expires - entry.created)
+                    answer["note"] = (
+                        f"The chart is stored on the MCP server; the link works for "
+                        f"{_span_text(int(entry.expires - entry.created))}. "
+                        "Show the user the url or embed it as an image.")
+                if _dropped:
+                    # an older link stopped working before its time: say so,
+                    # the caller may have handed that link to somebody
+                    _mine = sum(1 for d in _dropped if d.owner == _cid)
+                    answer["replaced_links"] = len(_dropped)
+                    answer["note"] += (
+                        f" To make room, {len(_dropped)} older chart link(s) stopped working"
+                        + (" (your own oldest)" if _mine == len(_dropped) else "")
+                        + f": the store holds {charts.max_charts} charts ([charts].max_charts)"
+                        + (", of which one caller may hold half while others store charts too."
+                           if _mine == len(_dropped) and len({e.owner for e in _chart_store(config).entries()}) > 1
+                           else "."))
+                return answer
+
+        rendered = await asyncio.to_thread(
             graph_render, client_manager, srv,
-            graphid=graphid, period=period, width=width, height=height,
-        ), raw_json=bool(raw_json), tz=await asyncio.to_thread(resolve_zone, client_manager, srv))
+            graphid=graphid, period=period, width=width, height=height, store=_store,
+            # a link that is only the configured default gives way to the picture
+            store_fallback=not (output or "").strip(),
+        )
+        tz = await asyncio.to_thread(resolve_zone, client_manager, srv)
+        picture = None if raw_json else _graph_picture(rendered)
+        if picture is None:
+            # an error, a link, or raw_json: the JSON as it is
+            return _raise_if_extension_error(rendered, raw_json=bool(raw_json), tz=tz)
+        summary, mime_type, encoded = picture
+        return CallToolResult(content=[
+            TextContent(type="text", text=_format_result(json.dumps(summary), False, tz=tz)),
+            ImageContent(type="image", data=encoded, mimeType=mime_type),
+        ])
 
     if _ext_allowed("graph_render"):
         _add_text_tool(
@@ -3703,19 +4009,21 @@ def _register_tools(
     async def _anomaly_detect(
         *,
         item_key: Annotated[str, Field(description="Item key to analyze, matched as a substring of key_ on every host (e.g. 'system.cpu.util', 'vm.memory.utilization'). " + _ITEM_KEY_RULE)],
-        hostgroupid: Annotated[Optional[str], Field(description="Host group ID (from hostgroup_get) - analyze all hosts in this group. One of hostgroupid or hostid is required.")] = None,
-        hostid: Annotated[Optional[str], Field(description="Single host ID (from host_get) - compare against group baseline. One of hostgroupid or hostid is required.")] = None,
+        hostgroupid: Annotated[Optional[str], Field(description="Host group ID (from hostgroup_get) - analyze all enabled hosts in this group. One of hostgroupid or hostid is required.")] = None,
+        hostid: Annotated[Optional[str], Field(description="Single host ID (from host_get) - compare this host with the other enabled hosts of a group: the group given in hostgroupid (the host must be in it), else one of the host's own groups (the smallest with at least 3 enabled hosts; the answer names it in 'group'). The answer then carries 'host' with this host's average and z-score. One of hostgroupid or hostid is required.")] = None,
         period: Annotated[Optional[str], _period_field("Analysis period (default: '7d')", schema_constraints)] = "7d",
-        threshold: Annotated[Optional[float], Field(description="Z-score threshold for anomaly (default: 2.0 = 2 standard deviations)")] = 2.0,
+        threshold: Annotated[Optional[float], Field(description="Z-score threshold for anomaly (default: 2.0 = 2 standard deviations). With N hosts the largest possible z-score is sqrt(N-1), so a small group needs a lower threshold: 5 hosts reach 2.0 only in the extreme case, 4 hosts at most 1.73, 3 hosts 1.41.")] = 2.0,
         server: Annotated[Optional[str], Field(description=server_desc)] = None,
         raw_json: Annotated[bool, Field(description=_RAW_JSON_PARAM_DESC)] = False,
     ) -> str:
         """Detect anomalous hosts by comparing metric values across a host group.
         Uses z-score analysis on trend data to find hosts that deviate significantly
-        from the group average. Requires at least 2 hosts with data.
+        from the group average. Requires at least 2 hosts with data; with few hosts
+        the default threshold cannot be reached (see threshold).
 
         Needs identifiers resolved beforehand: a host group ID (hostgroup_get) or a
-        host ID (host_get), and an item key that exists on those hosts (item_get)."""
+        host ID (host_get), and an item key that exists on those hosts (item_get).
+        With a host ID the host is compared with the hosts of a group, see hostid."""
         _raw_err = _check_raw_json_allowed(bool(raw_json))
         if _raw_err:
             raise ToolError(_raw_err)
@@ -3899,7 +4207,7 @@ def _register_tools(
 
     async def _problem_active_get(
         *,
-        severities: Annotated[Optional[list[int]], Field(description="Severity floor as a list of numeric codes. Default [2,3,4,5] (Warning and above). Pass [0,1,2,3,4,5] to include Information / Not classified.")] = None,
+        severities: Annotated[Optional[list[int]], Field(description="Severity floor as a list of numeric codes. Default [2,3,4,5] (Warning and above) unless the server is configured with another floor; the answer names the severities used. Pass [0,1,2,3,4,5] to include Information / Not classified.")] = None,
         hostids: Annotated[Optional[list[str]], Field(description="Restrict to problems on these hosts.")] = None,
         groupids: Annotated[Optional[list[str]], Field(description="Restrict to problems on hosts in these host groups.")] = None,
         limit: Annotated[Optional[int], Field(description="Max problems to return after filtering disabled triggers/hosts (default 50).")] = 50,
@@ -3929,8 +4237,13 @@ def _register_tools(
         For an unfiltered raw view (e.g. to also see stale problems), use
         problem_get instead.
 
-        Returns {"problems": [...], "count": N, "filtered_out": M} where
-        filtered_out = problems dropped due to disabled trigger/host.
+        Suppressed problems (host in maintenance, or suppressed by hand) are
+        returned too, each marked "suppressed": true; leave them out when the
+        question is what needs attention now.
+
+        Returns {"problems": [...], "count": N, "suppressed_count": S,
+        "filtered_out": M} where filtered_out = problems dropped due to
+        disabled trigger/host.
         """
         _raw_err = _check_raw_json_allowed(bool(raw_json))
         if _raw_err:
@@ -3952,6 +4265,77 @@ def _register_tools(
         )
         count += 1
 
+    async def _problem_history_get(
+        *,
+        period: Annotated[Optional[str], _period_field("How far back from time_till, which is now unless given (default: '24h'). Ignored when time_from is given", schema_constraints)] = "24h",
+        time_from: Annotated[Optional[int | str], Field(description="Start of the range (Unix timestamp, ISO 8601 date-time such as 2026-04-01T08:00:00Z, or a relative time such as now-1h, now/d or now-7d/d; a value without a zone is read in the zone resolved for the call). Overrides period.")] = None,
+        time_till: Annotated[Optional[int | str], Field(description="End of the range (Unix timestamp, ISO 8601 date-time or a relative time, as time_from). Default: now.")] = None,
+        status: Annotated[Optional[str], _constrained_field(
+            "'all' (default), 'resolved' (only problems that were resolved or closed) or 'unresolved' (started in the range and still open).",
+            {"type": "string", "enum": ["all", "resolved", "unresolved"]} if schema_constraints else None)] = "all",
+        severities: Annotated[Optional[list[int]], Field(description="Severities to return, as numeric codes (0 not classified, 1 information, 2 warning, 3 average, 4 high, 5 disaster). Default: the server's configured floor, else [2,3,4,5]. Pass [0,1,2,3,4,5] for everything.")] = None,
+        hostids: Annotated[Optional[list[str]], Field(description="Restrict to problems on these hosts.")] = None,
+        groupids: Annotated[Optional[list[str]], Field(description="Restrict to problems on hosts in these host groups.")] = None,
+        limit: Annotated[Optional[int], Field(description="Max problems to return, 1-1000 (default 100).")] = 100,
+        sortorder: Annotated[Optional[str], _constrained_field(
+            "'DESC' (newest first, default) or 'ASC'.", _sc.SORTORDER_ONE if schema_constraints else None)] = "DESC",
+        server: Annotated[Optional[str], Field(description=server_desc)] = None,
+        raw_json: Annotated[bool, Field(description=_RAW_JSON_PARAM_DESC)] = False,
+    ) -> str:
+        """Problems of a PAST time range, resolved ones included -- the tool for
+        "what happened last night / last week", "how long was X down", "which
+        alarms were closed".
+
+        problem_active_get and problem_get only know what is wrong NOW: a problem
+        that was resolved is gone from them. This tool returns every problem that
+        STARTED in the range, each with status "resolved" or "unresolved"; a
+        resolved one carries resolved_time, duration and closed_manually.
+
+        Returns {"problems": [...], "count": N, "returned": N, "resolved": R,
+        "unresolved": U, "range": "...", "severities": [...],
+        "severities_from": "...", "truncated": bool}. count, resolved and
+        unresolved are counted on the problems RETURNED: they are totals of the
+        range only while truncated is false. truncated = the range holds more
+        than was returned (counts_note says so): narrow the range or the
+        filters, or page with time_from and time_till, both given, moving one
+        end to the clock of the last problem returned. For what is wrong right
+        now use problem_active_get instead.
+        """
+        _raw_err = _check_raw_json_allowed(bool(raw_json))
+        if _raw_err:
+            raise ToolError(_raw_err)
+        srv = _resolve_server_for_caller(client_manager, server or _default_server_for_caller(client_manager))
+        _auth_err = check_token_authorization(srv, tool_prefixes=["problem", "event"])  # every source it reads
+        if _auth_err:
+            raise ToolError(_auth_err)
+        # The date-times the get tools take, read the same way and in the
+        # same zone. An integer or a numeric string passes through as it is.
+        _tz = await asyncio.to_thread(resolve_zone, client_manager, srv)
+        _times = _normalize_timestamps({"time_from": time_from, "time_till": time_till}, _tz)
+        for _name, _value in _times.items():
+            if isinstance(_value, str) and _value.strip():
+                try:
+                    int(_value)
+                except ValueError:
+                    raise ToolError(
+                        f"{_name} cannot be read as a time: {_value[:60]!r}. Use a Unix timestamp, an ISO 8601 "
+                        "date-time such as 2026-04-01T08:00:00Z or a relative time such as now-1h or now-1d/d.") from None
+        return _raise_if_extension_error(await asyncio.to_thread(
+            problem_history_get, client_manager, srv,
+            period=period, time_from=_times["time_from"], time_till=_times["time_till"], status=status,
+            severities=severities, hostids=hostids, groupids=groupids,
+            limit=limit, sortorder=sortorder,
+            max_chars=(getattr(config.server, "response_max_chars", response_max_chars)
+                       if config is not None else response_max_chars),
+        ), raw_json=bool(raw_json), tz=_tz)
+
+    if _ext_allowed("problem_history_get"):
+        _add_text_tool(
+            mcp, _problem_history_get, name="problem_history_get",
+            annotations=ToolAnnotations(**READ_ONLY),
+        )
+        count += 1
+
     # Pre-correlated view tools (single-call replacements for the
     # multi-step host.get/item.get/problem.get/history.get chain LLMs
     # struggle with, esp. local LLMs).
@@ -3963,6 +4347,8 @@ def _register_tools(
         raw_json: Annotated[bool, Field(description=_RAW_JSON_PARAM_DESC)] = False,
     ) -> str:
         """Single-call host status: identity + interfaces + monitored-state + active problems (severity Warning+, with disabled-trigger/host filtered out) + last 8 item values, in one self-contained JSON payload.
+
+        Availability is per interface (Zabbix 5.4 and later): each entry of 'interfaces' has type_label, available ("0" unknown, "1" available, "2" unavailable), available_label and error. A host without interfaces (active agent, HTTP or trapper items only) has no availability here. On Zabbix 5.0 / 5.2 it is host.available instead.
 
         Use this whenever an operator asks 'what is the status of <hostname>?' or 'what is wrong on <hostname>?'. Replaces the typical 3-4 tool chain (host_get + hostinterface_get + problem_get + item_get) so a one-shot LLM prompt can answer without follow-up tool calls."""
         _raw_err = _check_raw_json_allowed(bool(raw_json))
@@ -4028,6 +4414,8 @@ def _register_tools(
     ) -> str:
         """Whole-Zabbix dashboard summary: host / item / trigger / template counts + active-problem severity breakdown + top-N most-problematic hosts, in a single call.
 
+        Items and triggers come in three counts. monitored_item_count: enabled items on enabled hosts, the figure to quote for "how many items do we monitor"; enabled_trigger_count: enabled triggers of hosts. host_item_count / host_trigger_count: all that belong to hosts, disabled ones included. item_count / trigger_count: everything Zabbix stores, the items and triggers of templates included (usually many times the monitored figure).
+
         Use this for 'show me the overall status' / 'is everything OK?' / 'how many problems do we have right now?' style first-look prompts. Replaces five separate count + filter calls and the LLM correlation step that local models often get wrong."""
         _raw_err = _check_raw_json_allowed(bool(raw_json))
         if _raw_err:
@@ -4056,11 +4444,13 @@ def _register_tools(
         host: Annotated[Optional[str], Field(description="Technical host name, exact match (used together with key).")] = None,
         key: Annotated[Optional[str], Field(description="Item key, exact match on key_ (used together with host), e.g. 'system.cpu.load[all,avg1]'. " + _ITEM_KEY_RULE)] = None,
         period: Annotated[Optional[str], _period_field("Time window (default '1h')", schema_constraints)] = "1h",
-        limit: Annotated[Optional[int], Field(description="Max history points to include (default 100).")] = 100,
+        limit: Annotated[Optional[int], Field(description="Max history points to include, newest first (default 100). The statistics are computed on these points only: an item collected every minute fills 100 points in under two hours.")] = 100,
         server: Annotated[Optional[str], Field(description=server_desc)] = None,
         raw_json: Annotated[bool, Field(description=_RAW_JSON_PARAM_DESC)] = False,
     ) -> str:
         """Item metadata + last-N data points + min/max/avg statistics, in one call.
+
+        The statistics cover the points returned (the newest 'limit' values of the period), not necessarily the whole period: stats.samples, from_clock and to_clock say what they cover, stats.covers_period is false and stats_note is present when the period holds more. For the whole of a long period raise limit, or use trend_get.
 
         Use this for 'what was the average load on <host> over the last hour?' / 'show me memory usage trend on <host>'. Replaces the item_get + history_get + manual statistics loop the LLM has to write to answer trend questions.
 
@@ -4194,6 +4584,8 @@ def _register_tools(
                     if not _period_match:
                         raise ToolError("Invalid period format. Use e.g. '7d', '30d', '90d'.")
                     _amount, _unit = int(_period_match.group(1)), _period_match.group(2)
+                    # "m" is minutes here (docs/REPORTING.md), months of 30 days
+                    # in the other tools: the parameter description says so
                     _delta = {"d": 86400, "h": 3600, "m": 60}[_unit] * _amount
                     _period_to = int(time.time())
                     _period_from = _period_to - _delta
@@ -4217,11 +4609,16 @@ def _register_tools(
                     fetcher = getattr(data_fetcher, f"fetch_{report_type}_data")
                     _counted = rate_limit_counted.set(True)
                     try:
-                        context = await asyncio.to_thread(
-                            fetcher, client_manager, srv,
-                            {"hostgroupid": hostgroupid, "period": period, "period_from": _period_from, "period_to": _period_to, "company": company or report_engine.company_name},
-                            tz=tz,
-                        )
+                        # the report is built by the server from what it reads:
+                        # these calls are its own and are not masked
+                        # ([server].mask_secrets is for what a tool returns)
+                        from zabbix_mcp.secret_mask import internal_calls
+                        with internal_calls():
+                            context = await asyncio.to_thread(
+                                fetcher, client_manager, srv,
+                                {"hostgroupid": hostgroupid, "period": period, "period_from": _period_from, "period_to": _period_to, "company": company or report_engine.company_name},
+                                tz=tz,
+                            )
                     finally:
                         # whatever happens in the fetch, the next call of this
                         # caller is counted again
@@ -4402,7 +4799,7 @@ def _register_tools(
                 *,
                 report_type: Annotated[str, Field(description="Report type: 'availability', 'capacity_host', 'capacity_network', 'backup'")],
                 hostgroupid: Annotated[str, Field(description="Host group ID to include in the report")],
-                period: Annotated[Optional[str], Field(description="Report period: '7d', '30d', '90d' (default: '30d')")] = "30d",
+                period: Annotated[Optional[str], Field(description="Report period: a number followed by d (days), h (hours) or m, e.g. '7d', '30d', '90d', '24h' (default: '30d'). m = minutes here, not months as in the other tools; use d for days ('30d' for a month).")] = "30d",
                 company: Annotated[Optional[str], Field(description="Company name for report header (overrides config)")] = None,
                 server: Annotated[Optional[str], Field(description=server_desc)] = None,
                 save_to_file: Annotated[bool, Field(description="Write the PDF to the server's configured report directory instead of returning it inline. Requires [reporting].output_dir. Returns the path.")] = False,
@@ -4793,7 +5190,7 @@ def _serve(asgi_app: Any, uvicorn_kwargs: dict[str, Any], streams: "_StopNotific
     try:
         server.run()
     except KeyboardInterrupt:
-        pass
+        pass  # Ctrl-C: stop without a traceback, as uvicorn.run does
     if not server.started:
         sys.exit(3)      # as uvicorn.run does when the server did not start (the port is taken)
 
@@ -5018,9 +5415,16 @@ class _McpBodyLimit:
     capped by the MCP SDK itself from 2.2 on (4 MiB); the same figure here
     makes that hold for SDK 2.0 and 2.1 as well and for every other path.
 
-    The body is read up to the limit before the app sees the request, so an
-    oversized one is never parsed, with or without a Content-Length. Only
-    the request is read here: a response stream (SSE) is not touched.
+    The sign-in form is read up to its limit before the app sees the
+    request, so an oversized one is never parsed, with or without a
+    Content-Length. On every other path the body is counted while the app
+    reads it: the app is not kept waiting for a body it may not want. A
+    request without a valid MCP token is answered 401 at once, as before this
+    layer existed; were the body collected here first, every unauthenticated
+    connection could park up to 4 MiB in memory for as long as it withholds
+    the last byte. A body that grows past the limit ends for the app as a
+    disconnect and the client gets the 413. Only the request is read here: a
+    response stream (SSE) is not touched.
     """
 
     LOGIN = 64 * 1024                 # a sign-in form is a few hundred bytes
@@ -5055,7 +5459,10 @@ class _McpBodyLimit:
                         await self._refuse(send)
                         return
                 except ValueError:
-                    pass
+                    pass  # not a number: the body itself is counted below
+        if scope.get("path", "") not in self._login_paths:
+            await self._counted(scope, receive, send, limit)
+            return
         pending: list[Any] = []
         size = 0
         while True:
@@ -5076,6 +5483,40 @@ class _McpBodyLimit:
             return await receive()
 
         await self.app(scope, replay, send)
+
+    async def _counted(self, scope: Any, receive: Any, send: Any, limit: int) -> None:
+        """Pass the request on and count its body as the app reads it."""
+        size = 0
+        over = False
+        started = False
+
+        async def counted() -> Any:
+            nonlocal size, over
+            if over:
+                return {"type": "http.disconnect"}
+            message = await receive()
+            if message["type"] == "http.request":
+                size += len(message.get("body", b""))
+                if size > limit:
+                    over = True
+                    return {"type": "http.disconnect"}
+            return message
+
+        async def guarded(message: Any) -> None:
+            nonlocal started
+            if over and not started:
+                return                 # the app's answer to a cut body; the 413 goes out instead
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, counted, guarded)
+        except Exception:
+            if not over or started:
+                raise
+        if over and not started:
+            await self._refuse(send)
 
 
 class _AuthorizeErrorPage:
@@ -5557,7 +5998,7 @@ def _wire_reload(
     def _tokens(result: Any, info: dict) -> None:
         if "tokens" in info["changed"]:
             tokens = info["raw"].get("tokens") or {}
-            token_store.load_from_config({k: dict(v) for k, v in tokens.items() if isinstance(v, dict)})
+            token_store.load_from_config(tokens)
 
     def _oauth(result: Any, info: dict) -> None:
         if oauth_provider is None:
@@ -5672,7 +6113,9 @@ def _register_health_routes(mcp: Any, client_manager: ClientManager, health_moni
         report = await asyncio.to_thread(health_monitor.report, names, detail=False)
         return {
             "status": "ok",
-            "health": report["health"],
+            # a token whose allowed_servers names no configured server can use
+            # none: that is "none works" (overall() of nothing says healthy)
+            "health": report["health"] if names else UNHEALTHY,
             "version": _version,
             "uptime_seconds": int(time.time() - health_monitor.started_at),
             "checked_at": report["checked_at"],
@@ -5762,7 +6205,7 @@ def run_server(
                 doc = load_config_document(config_path)
                 tokens_raw = doc.get("tokens", {})
                 if tokens_raw:
-                    token_store.load_from_config({k: dict(v) for k, v in tokens_raw.items()})
+                    token_store.load_from_config(tokens_raw)
                     logger.info("Loaded %d MCP tokens from config", token_store.token_count)
     except Exception as e:
         logger.warning("Failed to load tokens from config: %s", e)
@@ -5878,7 +6321,6 @@ def run_server(
 
             def _load_clients() -> dict[str, Any]:
                 """Hydrate the in-memory client table from [oauth_clients.*]."""
-                from mcp.shared.auth import OAuthClientInformationFull
                 if not cfg_path_for_oauth:
                     return {}
                 try:
@@ -5888,26 +6330,14 @@ def run_server(
                 raw = doc.get("oauth_clients", {}) or {}
                 out: dict[str, Any] = {}
                 for cid, body in raw.items():
-                    body = dict(body)
-                    # Lift our own extension fields off the raw dict before
-                    # handing it to the framework's pydantic model (which
-                    # rejects unknown keys).  Stored back as private
-                    # attributes the provider reads off the client object.
-                    allowed_ips = body.pop("allowed_ips", None) or []
-                    access_ttl = body.pop("access_token_ttl_seconds", None)
-                    refresh_ttl = body.pop("refresh_token_ttl_seconds", None)
                     try:
-                        ci = OAuthClientInformationFull.model_validate(body)
+                        out[cid] = _oauth_client_from_config(str(cid), body, list(config.oauth.default_scopes))
                     except Exception as exc:
-                        logger.warning("Skipping malformed [oauth_clients.%s]: %s", cid, exc)
-                        continue
-                    if allowed_ips:
-                        object.__setattr__(ci, "_allowed_ips", list(allowed_ips))
-                    if access_ttl:
-                        object.__setattr__(ci, "_access_ttl", int(access_ttl))
-                    if refresh_ttl:
-                        object.__setattr__(ci, "_refresh_ttl", int(refresh_ttl))
-                    out[cid] = ci
+                        # which fields and why, never what was in them: a
+                        # pydantic error quotes the value it refused, and one
+                        # of the fields is the client secret
+                        logger.warning("Skipping malformed [oauth_clients.%s]: %s", cid,
+                                       _validation_summary(exc))
                 return out
 
             def _persist_client(client_info: Any) -> None:
@@ -5961,6 +6391,7 @@ def run_server(
                 subject_fingerprint=lambda subject: __import__(
                     "zabbix_mcp.admin.auth", fromlist=["current_password_fingerprint"]).current_password_fingerprint(
                     getattr(config, "_config_path", None), subject),
+                registration_scope_ceiling=list(config.oauth.default_scopes),
             )
             auth_kwargs["auth_server_provider"] = oauth_provider
             auth_kwargs["auth"] = AuthSettings(
@@ -6200,8 +6631,10 @@ def run_server(
     # with stale PDF payloads; the periodic sweeper is started below.
     object.__setattr__(config, "_task_store", _task_store)
     mcp.usage = usage_stats
-    if config.server.transport != "stdio":
+    if transport != "stdio":
         # over stdio there is one local caller and usually no writable log directory
+        # (the effective transport: --transport may differ from config.server.transport,
+        # whose default is "stdio")
         mcp.audit_config = config
         mcp.audit_clients = client_manager
     logger.info(
@@ -6282,6 +6715,12 @@ def run_server(
         if config.server.disabled_tools:
             parts.append(f"disabled: {', '.join(config.server.disabled_tools)}")
         logger.info("Registered %d tools (%s)", tool_count, "; ".join(parts))
+        # said by the loader as well, but that runs before the log file is
+        # open: an entry that selects nothing has to be in the log an
+        # operator reads next to the line above, which lists it as disabled
+        from zabbix_mcp.config import _warn_unknown_tool_entries
+        _warn_unknown_tool_entries("tools", config.server.tools)
+        _warn_unknown_tool_entries("disabled_tools", config.server.disabled_tools)
     else:
         logger.info("Registered %d tools", tool_count)
 
@@ -6372,6 +6811,43 @@ def run_server(
                     },
                 )
 
+        # A stored chart behind its link (issue #121). As with a report
+        # download, the random id is the credential: a picture embedded in
+        # a chat is fetched by a browser that has no bearer token to send.
+        # The route answers 404 while [charts].links is off, also for a
+        # chart stored before it was switched off.
+        if config is not None:
+            from starlette.responses import Response as _ChartResponse
+
+            if config.charts.links and _plain:
+                logger.warning(
+                    "Chart links will be served over plaintext HTTP (%s). The id in a link "
+                    "acts as a password and the chart is unencrypted in transit. Terminate TLS "
+                    "in front of the server and set [server].public_url to the https address, "
+                    "or switch [charts].links off.", _pub or f"http://{host}:{port}")
+
+            @mcp.custom_route("/charts/{chart_id}.png", methods=["GET"])
+            async def http_chart(request: Request):
+                if not config.charts.links:
+                    return _ChartResponse("Chart links are not available.", status_code=404)
+                found = await asyncio.to_thread(
+                    _chart_store(config).get, request.path_params["chart_id"])
+                if found is None:
+                    return _ChartResponse(
+                        "This chart link has expired or does not exist.", status_code=404)
+                png, _entry = found
+                return _ChartResponse(
+                    png,
+                    media_type="image/png",
+                    headers={
+                        "Content-Disposition": 'inline; filename="chart.png"',
+                        "Cache-Control": "no-store, private",
+                        "Referrer-Policy": "no-referrer",
+                        "X-Content-Type-Options": "nosniff",
+                        "Content-Security-Policy": "default-src 'none'",
+                    },
+                )
+
         # OAuth login + consent UI - only registered when [oauth].enabled.
         # Lives on the MCP port (same origin as the issuer URL) so the
         # browser does not have to deal with cross-origin cookies during
@@ -6449,7 +6925,7 @@ def run_server(
                             try:
                                 await cleanup_task
                             except (asyncio.CancelledError, Exception):
-                                pass
+                                pass  # the task was cancelled just above: whatever it raises ends here
 
                 asgi_app.router.lifespan_context = _lifespan_with_cleanup
 
@@ -6481,7 +6957,6 @@ def run_server(
                 logger.info("TLS enabled (cert: %s)", config.server.tls_cert_file)
 
             # Start admin portal on separate port (if configured)
-            admin_config = getattr(config.server, "_admin_config", None)
             admin_enabled = False
             config_path = getattr(config, "_config_path", None)
 
@@ -6494,7 +6969,7 @@ def run_server(
                         from zabbix_mcp.admin_bootstrap import admin_enabled as _admin_on
                         admin_enabled = _admin_on(admin_section)
                 except Exception:
-                    pass
+                    logger.debug("Admin portal: [admin] could not be read from %s; the portal is not started", config_path, exc_info=True)
 
             if admin_enabled and config_path:
                 admin_port = admin_section.get("port", 9090)

@@ -1,5 +1,201 @@
 # Changelog
 
+## v1.50 - 2026-12-12
+
+One addition, off until switched on: credentials stored in Zabbix can be kept out of what the tools return. And the Docker image carries the date it was built, which Artifact Hub requires before it lists an image.
+
+### Upgrading
+
+- **Nothing to change in `config.toml`.** A config of v1.49 loads as it is and every answer is the same as before until `[server].mask_secrets` is set.
+- **With `mask_secrets = true`** an export that holds credentials is refused instead of returned (a masked export could not be imported), and a write that sends the mask back is refused before it reaches Zabbix. See [docs/SECRET-MASKING.md](docs/SECRET-MASKING.md).
+
+### Added
+
+- **`[server].mask_secrets`: credentials stored in Zabbix stay out of tool answers.** Zabbix returns them to any API caller that may read the object, and through an MCP client they end up in the conversation: a chat webhook URL saved as a media address came back from `alert_get` that way. With `mask_secrets = true` the values of the credential fields are replaced by `********` in what every tool returns (the generated tools, `zabbix_raw_api_call`, the extension tools): media type `passwd` and webhook parameters whose name says they are a credential, script, item, LLD rule and web scenario passwords and credential headers, host `ipmi_password` and PSK, SNMP communities and SNMPv3 passphrases of interfaces and discovery checks, connector passwords and tokens, LDAP bind passwords, and `sendto` of a media or an alert when it is an http(s) address (an e-mail address or a phone number stays). An empty value stays empty and a value made of macros only (`{$SNMP_COMMUNITY}`) stays as it is. A write that sends the marker back in one of these fields is refused before it reaches Zabbix, naming the field (leave it out and Zabbix keeps the stored value), and a configuration export that holds such a value, an export of media types always, is refused instead of returned with markers, because a masked export cannot be imported. **The option is off by default and nothing changes until it is set**: every answer is what Zabbix returned. It is in the admin portal (Settings - TLS & Network Security - "Mask secrets in answers") and is applied without a restart. The list of fields is in [`docs/SECRET-MASKING.md`](docs/SECRET-MASKING.md). Reported and first built in the fork of @null-is1and.
+
+### Changed
+
+- **The Docker image says when it was built** (label `org.opencontainers.image.created`). Artifact Hub lists an image tag only with that label; the image of v1.49 was built once more with it, from the same source.
+
+## v1.49 - 2026-12-11
+
+What a call-by-call check of the [Zabbix AI Skills](https://github.com/initMAX/zabbix-ai-skills) against live Zabbix 6.0, 7.0 and 8.0 found in the server: about a thousand tool calls, each answer compared with what the tool's description promises. Nineteen places where the server answered something else, said nothing, or accepted a call that could not work. The package is on PyPI from this release line on.
+
+### Upgrading
+
+- **Nothing to change in `config.toml`.**
+- **A read-only token can no longer call `zabbix_raw_api_call` by name.** The tool was already missing from its tool list; reads through it still went out. Use the dedicated tool (`host_get` for `host.get`). Tokens that may write are not affected.
+- **`configuration_export` answers with an error instead of a cut export** when the export is larger than `response_max_chars` (50 000 characters by default). Export fewer objects per call, ask for JSON (about a quarter smaller), or raise the limit.
+- **Calls that Zabbix accepted and then ignored are refused now**: `proxy_hostid` in a host write on Zabbix 7.0 and later, `event_acknowledge` with a severity change without `severity` or a suppression without `suppress_until`, and `graph_render` with a graph ID that does not exist.
+- **`host_status_get` on Zabbix 5.4 and later** no longer has the host-level `available` key (it was always empty there); availability is on each entry of `interfaces`.
+- **Answers gained keys, none lost a meaning**: `health_check` (`name`), `problem_active_get` (`suppressed`, `suppressed_count`), `problem_history_get` (`returned`, `counts_note`), `item_history_summary_get` (`stats.from_clock`, `to_clock`, `covers_period`), `infrastructure_summary_get` (`monitored_item_count`, `enabled_trigger_count` and `host_*` counts), `anomaly_detect` (`host`, `group`, `group_chosen`).
+
+### Added
+
+- **`pip install zabbix-mcp-server`**: the package is published to PyPI by the release workflow (trusted publishing, no stored token). v1.48 is there as well.
+- **Labels for Artifact Hub** on the Docker image.
+
+### Fixed
+
+- **Calls under the caller's own Zabbix token while Zabbix is down or slow** waited for `request_timeout` twice each: the question for the Zabbix version was repeated before every call. A failed question is not repeated for 30 seconds.
+- **Renaming a Zabbix server that is written with dotted keys or as an inline table** failed with an internal error when the `[zabbix.*]` tables were not next to each other in `config.toml`.
+- **`health_check` did not say which server is which**: the entries are `server_1`, `server_2`, ... and nothing tied them to the configured names. Each entry has a `name` now, the value the `server` parameter of every tool takes; the keys are unchanged.
+- **`anomaly_detect` with `hostid` always failed** with "Need at least 2 hosts with trend data": the host ID narrowed the group down to that one host. A host is now compared with the other enabled hosts of a group: the one in `hostgroupid` (the host has to be in it), else the smallest of its own groups with at least 3 enabled hosts, which the answer names in `group` and `group_chosen`. The answer carries `host` with that host's average, z-score and `anomalous`. The description of `threshold` says that N hosts cannot exceed a z-score of sqrt(N-1), and the answer has a `note` when the threshold cannot be reached with the hosts analysed. A call with `hostgroupid` alone answers as before.
+- **`report_generate`: the `period` parameter says that `m` is minutes there** (as `docs/REPORTING.md` documents), while every other tool reads `m` as months of 30 days. Nothing changes in what the tool does; for a month pass `30d`.
+- **`host_create`, `host_update` and `host_massupdate` with `proxy_hostid` on Zabbix 7.0 and later** were answered with success by Zabbix and the host stayed without a proxy: the field was renamed in 7.0 and the old name is ignored there. The call is refused before it is sent, with the fields to use (`monitored_by` with `proxyid` or `proxy_groupid`). On 6.4 and earlier nothing changes.
+- **`host_status_get` answered `"available": ""` for every host on Zabbix 5.4 and later**, where availability is a property of each interface, not of the host. On those releases each entry of `interfaces` has `available`, `available_label` (`unknown`, `available`, `unavailable`), `error` and `type_label`, and the always empty `host.available` is gone. On 5.0 and 5.2 the answer is as before.
+- **`zabbix_raw_api_call` was hidden from a read-only token and still callable by name for read methods.** The tool list is what a token may call, so the call is refused now, for every method, with the dedicated tool to use (`host_get` for `host.get`). Nothing changes for a token that may write, for a caller without a token, or on a `read_only` server reached without a read-only token: reads through the raw call work there as before and writes are refused as before.
+- **`problem_active_get` did not mark suppressed problems**: a problem of a host in maintenance, or one suppressed by hand, came back like any other. Each problem has `suppressed` (true or false) and the answer has `suppressed_count`; no extra call to Zabbix.
+- **`problem_history_get`: a truncated answer read like the whole range.** `count`, `resolved` and `unresolved` are counted on the problems returned; the answer now has `returned` and, when `truncated` is true, `counts_note` saying that these are not totals of the range. The paging advice in `truncated_reason` named `time_till` alone, which together with `period` also moves the start of the range: it names both ends now (the end to keep with its value, the end to move). A range of one second (`time_from` equal to `time_till`) is answered instead of refused.
+- **`item_history_summary_get`: `stats` read like statistics of the period** and were computed on the newest `limit` values (100 by default, under two hours of an item collected every minute). `stats` now has `from_clock`, `to_clock` and `covers_period`, and the answer has `stats_note` when the period holds more values than were returned; the tool and its `limit` parameter say so. The figures themselves are computed as before.
+- **`graph_render` with a graph ID that does not exist returned a picture**: the Zabbix frontend draws a small empty PNG for an ID it does not know. The graph is looked up first (`graph.get`, which also checks permission) and a missing one is an error that says so. One more call to Zabbix per render.
+- **`event_acknowledge` took an action without the value it needs.** An `action` that includes 8 (change severity) without `severity` set the severity to 0 (not classified), and one that includes 32 (suppress) without `suppress_until` was answered with success and suppressed nothing. Both are refused before the call, naming the missing parameter; `suppress_until: 0` (indefinitely) is a value and is sent.
+- **`infrastructure_summary_get` counted the items and triggers of templates** in `item_count` and `trigger_count` (9085 items where 196 are on hosts) and had no other figure. New keys: `monitored_item_count` (enabled items on enabled hosts), `enabled_trigger_count` (enabled triggers of hosts) and `host_item_count` / `host_trigger_count` (on hosts, disabled ones included). `item_count` and `trigger_count` keep their meaning (everything, templates included), and `counts_note` in the answer says which is which. Four more count queries per call.
+- **The `filter` parameter of every get tool says what an empty string does**: `filter: {"vendor_name": ""}` does not match empty fields, Zabbix ignores it and returns everything; use `search` with `excludeSearch`, or a count. Nothing changes in what is sent.
+- **`map_get` named a parameter Zabbix does not have**: its description said `selectElements`; the parameter is `selectSelements` (in `extra_params`), and the description says so now.
+- **`trend_get` said the hours come oldest first**; a live server returned them newest first. `trend.get` has no sort and the order is the one of the database, so the description (and the README) no longer promise one: bound the period with `time_from` / `time_till` and order the rows by `clock`. Nothing changes in what is sent.
+- **`configuration_importcompare` was described as a dry run without its limits.** The Zabbix method answers `[]` for a file of hosts, maps or media types and for objects with new uuids under an existing name (which the import then refuses): the description says that an empty answer is no proof that an import changes nothing or succeeds.
+- **`configuration_export` returned an export cut in the middle** when it was larger than `response_max_chars`: the text ended in a `[TRUNCATED ...]` note and came as raw text where a smaller export is a JSON string. A cut export cannot be imported, so nothing of it is returned now: the call is an error with the size, the limit and what to do (export fewer objects per call, try `json`, raise `response_max_chars`). The same through `zabbix_raw_api_call`. An export under the limit is returned as before.
+- **README and INSTALL.md said the package is not on PyPI.** It is since v1.48: the manual installation shows `pip install zabbix-mcp-server` (and `zabbix-mcp-server[reporting]` for PDF reports) next to the install from a checkout.
+- **README: what `graph_render` needs on Zabbix 6.0 and later** (`frontend_username` and `frontend_password` in the `[zabbix.<name>]` entry, and an `https://` URL), and that `Zabbix frontend did not return an image` is the answer without them.
+
+### Changed
+
+- **The publish workflow sends a semantic version to the MCP Registry** (`X.Y` as `X.Y.0`). The registry sorts by semantic version and did not take `1.48` as newer than `1.47.1`; the entry of v1.48 had to be published once more as `1.48.0`.
+
+## v1.48 - 2026-12-11
+
+One release for everything since v1.47.1. The container starts from environment variables alone, which is what one-click container platforms need, and the entry in the official MCP Registry carries the Docker image. The rest is the backlog of the project's daily review: 43 findings fixed, each code fix with a regression test, two of them of high weight (one unreadable entry under `[tokens]` switching off authentication, and a renamed Zabbix server becoming a different default). See Security and Fixed.
+
+### Upgrading
+
+- **Nothing to change in `config.toml`.**
+- **Tokens with hand-picked scopes see a slightly different tool list**: an extension tool (`problem_history_get`, `graph_render`, `host_status_get`, ...) is listed exactly when the token may call it. A token with `monitoring` gains six tools it could always call but never saw (`graph_render`, `anomaly_detect`, `capacity_forecast`, `item_threshold_search`, `report_generate`, `health_check`) and no longer sees `infrastructure_summary_get`, whose call also needs `template` (group `data_collection`) and was refused; a token with `extensions` alone no longer sees tools it could not call. No token loses a tool it could both see and call.
+- **`graph_render` returns the picture as MCP image content** (a text block with graph, period and size, and an image block) instead of JSON text with a base64 data URI. A model can look at it now; a script that read the `image` field of the JSON passes `raw_json=true` to get the old form, which needs a token with `allow_raw_json = true` (Allow raw JSON in the portal). `output="url"` answers as before.
+- **An entry in `tools` or `disabled_tools` is read without surrounding spaces**, so `"users "` now selects the group it names (it selected nothing before), and an entry that selects nothing is warned about at load. Scopes of tokens and OAuth clients are read as before.
+- **Three things that did not load before load now.** A `[zabbix.<name>]` whose host name holds an underscore was skipped and is a Zabbix server now: if it is the first in the file it becomes the default one. A hand-written `[oauth_clients.<id>]` without `client_id` was skipped and is a client now; without a `scope` of its own it gets `[oauth].default_scopes`. A `[tokens.x]` that sat beside an unreadable one was dropped with it and authenticates again.
+- **`/health/ready` answers 503, and `/health` says `unhealthy`, to a token that cannot use any Zabbix server** (it was 200 and `ready`). A probe should use a token that can reach a server, or none.
+- **Usage page: a token id with characters outside letters, digits, `-` and `_`** (`ci+prod`) was counted under a changed name (`ci_prod`) and is counted under its own from now on, so its history shows as two rows across the upgrade.
+- **`[oauth].default_scopes` narrower than `["*"]` is now enforced.** A client that registers itself is stored with at most these scopes. A client cut down this way that still sends `scope=*` to `/authorize` gets `invalid_scope`. Clients already stored keep their scope until you change it on the client's page. One change applies with the default `["*"]` too: a client stored with a scope of its own that sends no `scope` to `/authorize` is offered that scope, not the whole catalog.
+
+### Added
+
+- **A first `config.toml` from environment variables.** When the config file does not exist and `ZABBIX_URL` is set, the server writes it once from `ZABBIX_URL`, `ZABBIX_API_TOKEN` and `MCP_AUTH_TOKEN` (optional: `ZABBIX_SERVER_NAME`, `ZABBIX_READ_ONLY`, `ZABBIX_VERIFY_SSL`, `MCP_PUBLIC_URL`) and starts. The Zabbix API token stays in the environment (the file refers to it); `MCP_AUTH_TOKEN` is stored as a hash like every MCP token and is managed in the admin portal from then on. It is required, and the generated config sets `require_auth = true`, because it listens on every interface of the container. Variables that make no valid configuration are refused and leave no file behind. With `--transport stdio` (a client that runs the image itself) two variables are enough, `ZABBIX_URL` and `ZABBIX_API_TOKEN`: there is no port to protect. An existing file is never touched, and an installation with its own `config.toml` sees no difference. Table of the variables in the README, Docker section.
+
+- **A Gemini CLI extension**: `gemini extensions install https://github.com/initMAX/zabbix-mcp-server` asks for the address of your server and a token and connects Gemini CLI to it (`gemini-extension.json` in the repository root; checked with Gemini CLI 0.73: the address and the `Authorization` header arrive as entered).
+- **`deploy/portainer-template.json`**: a Portainer app template for the image (the three variables, the two ports, a volume for `/etc/zabbix-mcp`).
+
+### Security
+
+- **"Switch OAuth off" could leave the MCP endpoint without authentication.** The portal refuses to switch OAuth off while it is the only authentication, but it looked at the text of `config.toml`, not at what the server loads: a `[tokens.x]` without a usable hash, or `auth_token = "${VAR}"` with an empty variable (the shape of the shipped compose file), passed the check. It decides the way the server does at start now.
+- **`[oauth].default_scopes` was not a ceiling**, although the portal and the v1.47 changelog said so: a client could register with `*` and get it, and `/authorize` without `scope` offered every group. Registration is cut down to the list, and a missing `scope` means the scope the client is registered with. A portal user still had to sign in and press Allow, and the role ceiling held.
+
+- **One unreadable entry under `[tokens]` switched off authentication.** A `[tokens.x]` whose `token_hash` was not text (a number, for example), or a stray value under `[tokens]` that is no table, made the loader drop every token; with no other authentication the MCP endpoint then answered without a token, and a reload in that state kept a revoked token valid. Only the entry that cannot be read is skipped now, with a message, at start, on reload and in the portal.
+- **The caller's own Zabbix token (`X-Zabbix-Token`) followed a redirect to another address.** A Zabbix URL that redirects elsewhere received the token. No redirect is followed with it now, the same host included: the call ends with an error that names where Zabbix pointed, is not repeated, and a write is not reported as a call of unknown outcome.
+- **The audit log could hold argument values in the reason of a failed tool call**, although it records argument names only: an error text that quoted a value in a form the masking did not know went in as it was. Quoted pieces of an error text that are part of an argument are masked now; an unquoted value shorter than three characters can still appear.
+- **The MCP port read the whole request body (up to 4 MiB) before the token was checked**, so a connection without a token could park that much before it was refused. The body is counted while it is read and a request without a token is answered 401 at once. `/register` and `/token`, which take no token by design, still read up to the limit.
+- **`install.sh uninstall` left report files and the certbot hook on the host, and the private keys of the certificate readable by the group of the removed service user.** The reports and the hook (when it is the installer's own) are removed; the certificates stay, and their private keys and directories are for root only again. A custom `[reporting].output_dir` is not touched.
+
+### Fixed
+
+- **`graph_render` with `period = "1m"` drew the last minute, not a month**, and `6H` returned the frontend's error picture as a chart: the period went to the Zabbix frontend as written, where `m` is a minute and units are case-sensitive. Months are sent as 30 days each, as the description says. Older than v1.47.
+- **Settings: one value the page could not read made the sections after it show defaults, and Save wrote those defaults** (for example OAuth back to open registration with `*`, or the mail settings emptied). The page reads numbers the way the loader does and refuses to save the form that holds an option it cannot read, naming the option; the other forms save as usual.
+- **A chart directory that cannot be created** made `graph_render` fail with a file system path instead of falling back to the picture, as it does for the other errors of the chart store.
+- **`problem_history_get` refused ISO 8601 and relative times** (`"2026-12-10T22:00:00"`, `"now-1h"`) that the other tools take; `time_from` / `time_till` take them now, read in the time zone of the call.
+- **`problem_history_get` with a `status` filter** could answer `count: 0, truncated: true` without saying that it had searched only the newest part of the range, and its hint always named `time_till`, which with `sortorder = "ASC"` returns the same rows again. The reason now says how many problems were searched and which parameter and value continue.
+- **Portal and loader, odd values**: the "disabled" badge of a user follows the same reading as the login (`disabled = "false"` showed the badge); a `request_timeout` that is no number is said on the server page instead of being shown as 0 and saved as 5; `request_timeout = inf` and `api_token = 12345` in one `[zabbix.<name>]` stopped the whole start with a traceback and now skip that server with a message.
+- **Renaming a Zabbix server in the portal moved it to the end of `config.toml`**, and the first server in the file is the default one: after a rename, calls without `server` went to a different Zabbix. The section keeps its place (a server written with dotted keys or as an inline table is still moved).
+- **The portal could not add a server, a token or the AI settings when the tables of a kind were not next to each other in `config.toml`** (a hand-edited file); it failed with an internal error.
+- **A hand-written `[oauth_clients.<id>]` as the documentation shows it did not load** (it wanted `client_id` inside and an authentication method); the table name is the client id, a block without a secret is a public client (PKCE is required as for every client) and one with a secret uses `client_secret_post` unless it says otherwise.
+- **The audit of tool calls was not written when the transport came from `--transport`** on the command line, and rows of the same second were listed in reverse order, so Recent Activity showed the oldest of them. The audit search did not find text with diacritics.
+- **Capacity reports read the wrong items on the standard templates** (memory utilization, the exact key before a look-alike, CPU idle not inverted in the network report, `net.if.get.*` of Zabbix 8.0), and the backup report by triggers showed a problem that was still going on as green.
+- **`install.sh update` checked the restarted server on 127.0.0.1 only** and reported a server listening elsewhere as not working; the installer read the MCP port from the first `port =` line of the file, `[admin]` included; `install.sh generate-token test-config` ran `test-config` instead of creating a token of that name.
+- **The portal saved a Zabbix URL the loader refuses**, and the server dropped out on the next reload; the page says why now. A Zabbix URL with an underscore in the host name (a Docker service name) was refused and is accepted.
+- **Calls under the caller's own Zabbix token on Zabbix before 6.4** answered "Not authorized" until the server had learned the Zabbix version by another call.
+- **Usage page**: token names lost their diacritics and different ids could merge into one row; a custom period longer than 1000 days drew an empty chart.
+- **`/health/ready` answered 200 to a token that cannot use any Zabbix server.**
+- **A password with a space at its edge, set on the user's page, did not work at login.**
+- **Tool descriptions**: `source_file` was not described for `configuration_import` and `configuration_importcompare`; `graph_create` did not say that a colour is required, so the first call failed; `extra_params` could not carry `output` for a get tool.
+- **`scripts/restore_trigger_macros.py`** did not restore a trigger where Zabbix had put the value of a macro in quotes.
+- **Documentation corrected where it did not match the code**: `docs/REPORTING.md` described the answer of `report_generate` from before v1.36, `INSTALL.md` advised an `[admin] host` option that does not exist, and several counts and limits in README, `SECURITY.md` and `docs/OAUTH.md`.
+- **Client wizard**: LibreChat with the caller's Zabbix token and several Zabbix servers printed a header the server refuses (one variable per server now); the generic client in OAuth mode lacked the `X-Zabbix-Token` header the page promised; the "Quick test (curl)" caption expected `405` where a working server answers `400` / `401` (or `200` for SSE); a bearer snippet without a picked token shows `YOUR_TOKEN_HERE` instead of no header. `config.example.toml` said 75 tools without writes; it is 85.
+
+### Changed
+
+- **The tool list follows what a token may call** for the extension tools, see Upgrading.
+- **The MCP Registry entry of v1.47.1 was published without the image** (the image could not be public at that moment); the README said otherwise. From this version the entry describes `ghcr.io/initmax/zabbix-mcp-server` as the README says.
+
+## v1.47.1 - 2026-12-11
+
+A follow-up of v1.47: a prebuilt Docker image and an entry in the official MCP Registry, Kilo in the client wizard, and the findings of the code scanning and code quality checks that were switched on for the repository with that release (two of them kept secrets out of the log, one fixed `configuration_import`). Nothing to change on upgrade.
+
+### Added
+
+- **Kilo in the client wizard** (20 clients now): the `kilo.jsonc` entry of the current Kilo (VS Code extension and CLI), with a token or with OAuth sign-in.
+- **A prebuilt Docker image**: `ghcr.io/initmax/zabbix-mcp-server:<version>` and `:latest`, amd64 and arm64, built and pushed by a workflow when a release is published. Building from the repository works as before.
+- **An entry in the official MCP Registry** (`io.github.initMAX/zabbix-mcp-server`, `server.json` in the repository), published by the same workflow. It describes the image as a stdio server started from `ZABBIX_URL` and `ZABBIX_API_TOKEN`, and points at the installation guide for everything else.
+
+### Security
+
+- **The password of the first administrator is no longer written to the log file.** When the server starts with the portal on and no user (a container without the installer), it creates `admin` with a generated password and shows it once. It was handed to the logger as well, so with `log_file` set it stayed in a file that is rotated and possibly shipped elsewhere. It is printed on standard error only now (the terminal, `docker logs`, `journalctl`), and the log says where to look. If you started a server this way and still use that generated password, change it.
+- **A malformed `[oauth_clients.<id>]` in `config.toml` could put the value of the refused field into the log**, the client secret included when that was the field of the wrong type. The message names the fields and what is wrong with them now, never their values. Entries the server writes itself were not affected, only a hand-edited one.
+
+### Fixed
+
+- **`configuration_import` with a `source_file` that is not UTF-8 text answered "Bad file descriptor".** The file's descriptor was closed twice on that path (and on another error it was not closed at all). The answer is "source_file is not UTF-8 text." now, and the descriptor is closed exactly once on every path. Found by GitHub's code quality scan.
+
+### Changed
+
+- **`[admin.ai]`: the OpenAI parameter name is chosen by the host of `base_url`**, not by whether the address contains `api.openai.com` somewhere. No effect on a real configuration; a proxy whose address merely contained that text was treated as OpenAI.
+- **A clean-up after the first code quality scan of the repository**: unused imports and variables removed, a block of the token form that had computed a "needs restart" flag nobody read since v1.45, every deliberately ignored error now says why in a comment, and four places where an error was dropped silently write a debug line instead (the update check setting and `[admin.users]` at login, Test connection of a Zabbix server, an unreadable `[admin]` at start). No behaviour changes.
+- **`SECURITY.md`: a vulnerability can be reported through GitHub's private reporting** (the Report a vulnerability button), next to the e-mail address.
+
+## v1.47 - 2026-12-10
+
+Three of the four requests of [#121](https://github.com/initMAX/zabbix-mcp-server/issues/121) by @metehan25, all additions and all off until switched on: `graph_render` can answer with a link instead of base64, `problem_history_get` returns the problems of a past time range with resolved ones included, and the default severity of the problem tools can be set for the installation and per Zabbix server.
+
+### Upgrading
+
+- **Nothing to change.** A config of v1.46.1 loads as it is, and nothing behaves differently until `[charts].links` or `problem_min_severity` is set.
+- **`problem_active_get` has two more fields in its answer** (`severities`, `severities_from`); the existing ones are unchanged.
+- **One more tool in the catalog** (`problem_history_get`, 256 tools in all). An installation that counts against a client's tool limit sees one more.
+- **Behind a reverse proxy that forwards a list of paths**, forward `/charts/` when you switch chart links on.
+
+### Added
+
+- **Charts behind a link** (`[charts]`, off by default). `graph_render` takes `output = "url"`: the PNG is stored on the MCP server and the answer is a link, so the picture stays out of the model's context and a client that cannot show base64 can still display it. The link works for `link_ttl` (24 hours by default) or, with `0`, until an administrator deletes the chart; `max_charts` bounds how many are held; `default_output` chooses what the tool does when the call does not say; a link that is only that default gives way to the picture, with the reason in `note`, when the chart cannot be stored (a store full of kept charts, a data directory that cannot be written). `output = "image"` is unchanged and remains the default. A link is a capability URL as for report downloads: no token, 192 random bits, PNG only. See [Charts behind a link](README.md#charts-behind-a-link).
+- **A Charts page in the admin portal** (administrators only): every stored chart with a preview, who rendered it, from which Zabbix server, when it expires and its link; keep a chart, let it expire, delete it, delete all. The chart settings are in Settings - Charts. Storing a chart and every action on the page is in the audit log, without the link.
+- **`problem_history_get`**: the problems that started in a time range (`period`, or `time_from` / `time_till`), each `resolved` or `unresolved`; a resolved one with the time it was resolved, how long it lasted and whether it was closed by hand. Filters by status, severities, hosts and host groups, up to 1000 rows, and says when the range holds more than it returned. It reads events, so a token with limited scopes needs both `problem` and `event`. `problem_active_get` and `problem_get` only know what is wrong now.
+- **A default severity for the problem tools** (`problem_min_severity`, off by default): in `[server]` for the installation and in `[zabbix.<name>]` for one Zabbix server (a severity name, or `"off"` to keep the built-in default there). It applies to `problem_active_get` and `problem_history_get` when the call passes no `severities`; a call that passes them is served as asked, and the answer says which severities were used and where the default came from. The raw `problem_get` and `event_get` are not filtered. In the portal: Settings - MCP Server, and the edit page of a Zabbix server.
+
+- **The client wizard: 19 clients, checked against their current documentation.** New: Roo Code, Zed, opencode, LM Studio, LibreChat. Signing in through OAuth is offered for every client that can (Claude Code, Codex, VS Code, Cursor, Zed, Gemini CLI, opencode, next to Claude and ChatGPT), with the client's own sign-in command. Each client's page says when it was last compared with that client's documentation.
+- **The caller's own Zabbix token in the wizard's snippet.** Where a Zabbix server takes `X-Zabbix-Token`, the snippet can carry the header in the place that client takes custom headers; it does by default when the picked server refuses calls without it. A client that cannot send a custom header (ChatGPT, a Claude connector, Open WebUI) is told so, with what that means for a server set to "required". LibreChat's snippet asks every LibreChat user for their own Zabbix token.
+- **Settings that were in config.toml only now have a place in the portal**: trusted proxies (Settings - TLS & Network Security), the tool list cache (Tool Exposure), an OAuth section (client self-registration, the scopes of a new client, the lifetimes of access tokens, refresh tokens and sign-in codes), and "Skip version check" on a Zabbix server. A test now fails when an option is added without a field or a stated reason.
+- **A user can be disabled in the portal** (Users - Edit, `[admin.users.<name>].disabled`, which the server already honoured but only the file could set). The account, its role and its password stay; the user is signed out, cannot sign in, and the access of the OAuth clients that user approved stops until the account is enabled again. Nobody disables their own account, and a disabled admin no longer counts as "an admin remains" when the last one is demoted or deleted.
+- **OAuth can be switched off where it is switched on** (OAuth Clients - Switch OAuth off, administrators only, with a confirmation). It writes `[oauth].enabled = false` and nothing else: the public URL and the registered clients stay for when it is switched on again. As for switching it on, the endpoints change at the next restart, and until then the page says which way it is waiting and offers to take the switch-off back (Keep OAuth on). It is refused while OAuth is the only authentication of the server (no `[tokens.*]`, no `[server].auth_token`): the next start would serve the MCP endpoint without authentication, or not start at all with `require_auth`.
+- **`graph_render` says when a new link cost an older one**: `replaced_links` and a sentence in `note` when the store was full (or the caller at its share) and an older chart made room, so a link that was handed to somebody does not stop working without a word. The audit row carries the count.
+
+### Changed
+
+- **Wizard snippets that had gone stale.** Claude Desktop's `mcp-remote` entry keeps the header value in `env` (Claude Desktop on Windows does not escape a space in `args`) and adds `--allow-http` for plain HTTP to another machine. VS Code gets `~/.copilot/mcp-config.json` with `mcpServers` (the `.vscode/mcp.json` format is deprecated by VS Code). Cline gets `"type": "streamableHttp"` (`"http"` is not a value Cline knows; without a type it assumes SSE). Codex has no SSE and reads a token from the environment through `bearer_token_env_var`, not through `${VAR}` in `http_headers`. ChatGPT is added as a custom MCP server from the Plugins menu, a Claude connector under Customize - Connectors. goose's Windows path and n8n's authentication choices are corrected. The README examples follow.
+- **Screenshots of the portal in the README** are retaken (they dated from v1.20), now at double pixel density.
+- **`SECURITY.md` names one supported version, the latest**, in place of a table of thirty: fixes have always come as a new release, never as a patch to an older one. The two releases that fixed a privately reported vulnerability are listed with who should upgrade.
+- **"Scopes of a new client" can no longer be saved empty.** An empty field removed the option, and without the option a new OAuth client may ask for everything: clearing the field to hand out nothing handed out all of it. `*` says "everything" in so many words.
+- **A request timeout the portal changes is explained.** The portal saves 5 to 3600 seconds for a Zabbix server and used to lower a larger value of the file without a word on the next save of that server. The edit page now says what the file has, what a save will make of it and why there is a limit (a waiting call holds a worker thread); the message after a save says the same when a value was changed.
+
+### Fixed
+
+- **The wizard printed the OAuth sign-in address under the MCP path** (`https://host/mcp/oauth/login`, which is a 404). The sign-in page is at the root; a `login_path` from the configuration is used.
+- **The wizard told the reader to switch the server to stdio** to use a stdio snippet, which would have taken the HTTP service away from every other client. With stdio the client starts its own server process; the page says so.
+- **A disabled portal user got a "login successful" row in the audit log** and was sent back to the sign-in page by the next request. The sign-in form refuses the account, with the words of a wrong password.
+- **The page of an MCP token always showed "-" as its creation date**: the portal wrote `created_at` and nothing read it.
+- **The portal refused to save values the loader takes**: a tool group or tool prefix in another letter case in `tools` / `disabled_tools`, up to 200000 `max_tokens` and a 5 second timeout for the AI provider (the browser's limits were narrower than the server's), a 600 second SMTP timeout. `update_check_enabled = "false"` (quoted) is read as off, like every other switch.
+- **A number written as text stopped the whole load with a traceback** (`request_timeout = "five minutes"` in one `[zabbix.<name>]`, the lifetimes of `[oauth]`, `max_tokens` / `timeout` of `[admin.ai]`, `smtp_port` / `timeout` of `[reporting.email]`, a `log_level` that is not text). It is a configuration error that names the option now, and for a Zabbix server only that server is skipped, as for its other mistakes. Values that loaded before load as before.
+
+### Not in this release
+
+- The fourth request of #121, custom tools and editable tool descriptions, belongs to the plugin host planned for 2.0 ([#47](https://github.com/initMAX/zabbix-mcp-server/issues/47)).
+
 ## v1.46.1 - 2026-12-05
 
 Follow-ups of the v1.46 review that were found and left open there: a refused save no longer throws away what was typed, the portal's data directories are no longer fixed to `/etc/zabbix-mcp`, an error of `/authorize` is a page in a browser, times state their time zone, and the audit row of a tool call says more ([#49](https://github.com/initMAX/zabbix-mcp-server/issues/49)). Verified the same way as v1.46: 2053 tests on Python 3.14 and 3.10 (as root and as an ordinary user), with MCP SDK 2.0.0 and 2.3.0 and inside the Docker image, all tools against Zabbix 5.0 to 8.0, the caller's token against real Zabbix 5.4 to 8.0.

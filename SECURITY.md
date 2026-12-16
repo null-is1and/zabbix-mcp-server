@@ -6,10 +6,10 @@ If you discover a security vulnerability in Zabbix MCP Server, please report it 
 
 **Do not open a public GitHub issue for security vulnerabilities.**
 
-Instead, contact us directly:
+Instead, report it privately, in one of two ways:
 
-- **Email:** [info@initmax.com](mailto:info@initmax.com)
-- **Subject:** `[SECURITY] Zabbix MCP Server — <brief description>`
+- **GitHub (preferred):** the **Report a vulnerability** button on the [Security tab](https://github.com/initMAX/zabbix-mcp-server/security/advisories/new) of the repository. The report is visible only to you and to the maintainers, and the fix and the advisory are prepared in the same place.
+- **Email:** [info@initmax.com](mailto:info@initmax.com), subject `[SECURITY] Zabbix MCP Server - <brief description>`
 
 We will acknowledge your report within 48 hours and work with you on a fix.
 
@@ -48,9 +48,9 @@ Zabbix 5.0 and 5.2 have no API tokens (introduced in 5.4) and are out of upstrea
 
 ### Admin Portal Security
 
-- Session-based authentication with scrypt password hashing (n=16384, r=8, p=1)
+- Session-based authentication with scrypt password hashing (N=131072, r=8, p=1 for a password set in the portal; N=16384 for one set by the installer)
 - Session cookies: `HttpOnly`, `SameSite=Strict`, `Secure` (on HTTPS) - prevents XSS and CSRF
-- Login rate limiting: 5 attempts per 5 minutes per IP, 30-second lockout
+- Login rate limiting: 5 failed attempts per IP inside a rolling 5-minute window; further attempts are refused until the oldest one leaves the window
 - POST rate limiting: 30 requests per minute per client address (the TCP peer, or the address forwarded by a proxy; see Network Security for which proxy is believed)
 - Password policy: minimum 10 characters, at least one uppercase letter and one digit
 - Role-based access control: admin (full), operator (tokens/templates), viewer (read-only)
@@ -146,6 +146,20 @@ The route is served outside the MCP endpoint's `TransportSecuritySettings`, so i
 
 **Email** delivery is refused unless `[reporting.email].enabled` is set **and** the recipient matches `allowed_recipients`. The allowlist is mandatory - the config loader and the admin form both refuse to enable email without it, because an LLM that can pick an arbitrary recipient is an exfiltration channel for monitoring data. Entries are exact addresses or `*@domain` globs; `*` disables the restriction entirely and should be a deliberate choice. Attachments are capped at 25 MB and SMTP failures are reported without echoing credentials. The SMTP password is stored in `config.toml` under the same `0640` permissions as the rest of the file, supports `${ENV_VAR}` indirection, and is never sent to the admin portal's browser session.
 
+### Chart Links (v1.47+)
+
+`graph_render` can store a rendered chart on the MCP server and answer with a link (`[charts].links`, **off by default**). What that opens and how it is fenced:
+
+- **A capability URL.** `GET /charts/<id>.png` on the MCP port needs no bearer token, because a picture embedded in a chat is fetched by a browser that has none. The id is 192 random bits; whoever has the link sees the chart until it expires (`link_ttl`, 24 hours by default) or an administrator deletes it. Do not switch links on if a chart must not be readable outside the conversation it was made in. The IP allowlist (`allowed_hosts`) applies to the route as to every other.
+- **The link is not bound to the caller.** With `[zabbix.<name>].user_token`, the right to see the graph is checked under the caller's own Zabbix token before it is rendered; the link that results can be opened by anyone it is passed to.
+- **Only a PNG is stored and served.** The bytes come from the Zabbix frontend; anything that does not start with the PNG signature is refused, on the way in and again on the way out. The answer is `image/png` with `nosniff`, `no-store`, `no-referrer` and a `default-src 'none'` policy.
+- **The id is checked against a fixed pattern before the disk is touched**, a chart file that is a symbolic link is neither loaded nor served, and files are written with mode 0640 into a 0750 directory. The directory is the server's own: anyone who can write there can already write the server's other state.
+- **Bounded.** At most `max_charts` charts of at most 5 MiB each; files a crash left unfinished are removed at the next start. Charts set to be kept are never dropped automatically, a store full of them refuses a new link.
+- **One caller cannot take the links of the others.** Where several MCP tokens or OAuth clients store charts, one of them holds at most half of `max_charts`; past that its own oldest chart makes room, and when the store is full the room is made at the expense of whoever holds the most. A caller that is alone in the store (one token, or no authentication) has all of it. Any token that may call `graph_render` may create links while they are switched on; there is no per-token switch for it yet.
+- **A link is only built from an address somebody vouched for** (`public_url`, or forwarded headers from `trusted_proxies`), as for report downloads.
+- **The portal page is for administrators only.** It shows every stored chart of every Zabbix server with its link. Storing a chart, and keeping, expiring or deleting one in the portal, are rows in the audit log, with the first 8 of the 32 characters of the id to tell charts apart; the whole id, which is the credential, is never written to the audit log or the server log.
+- **Switching `links` off closes every link at once** (404), without a restart.
+
 ### Audit Logging
 
 - All admin portal and OAuth actions logged to `/var/log/zabbix-mcp/audit.log` (JSON lines)
@@ -156,36 +170,21 @@ The route is served outside the MCP endpoint's `TransportSecuritySettings`, so i
 
 ## Supported Versions
 
+Fixes, security fixes included, are released as a new version; older versions are not patched separately. Run the latest one.
+
 | Version | Supported |
 |---|---|
-| 1.46.1 (latest) | Yes |
-| 1.46 | Yes |
-| 1.45 | Yes |
-| 1.44 | Yes - with OAuth on a local http address (the shipped docker-compose.yml), upgrade: 1.44 does not start there, see the changelog of 1.45 |
-| 1.43 | Yes |
-| 1.42.4 | Yes |
-| 1.42.3 | Yes |
-| 1.42.2 | Yes |
-| 1.42.1 | Yes - upgrade, see the advisory of 1.42.2 |
-| 1.42 | Yes - upgrade, see the advisory of 1.42.2 |
-| 1.41 | Yes |
-| 1.40 | Yes |
-| 1.39 | Yes |
-| 1.38 | Yes |
-| 1.37.4 | Yes |
-| 1.37.3 | Yes |
-| 1.37.2 | Yes - upgrade, see advisory below |
-| 1.37.1 | Yes |
-| 1.37 | Yes |
-| 1.36.2 | Yes |
-| 1.36.1 | Yes |
-| 1.36 | Yes |
-| 1.35 | Yes |
-| 1.34 | Yes |
-| 1.33 | Yes |
-| 1.32 | Yes |
-| 1.31 | Yes |
-| 1.30 | Yes |
+| 1.50 (latest) | Yes |
+| 1.30 - 1.49 | Upgrade to the latest version |
 | < 1.30 | No |
 
-Versions older than 1.30 no longer receive fixes - upgrade with `./deploy/install.sh update` (or `pip install --upgrade zabbix-mcp-server`); config and tokens are preserved across updates.
+Releases that fixed a privately reported vulnerability (other releases carry smaller hardening too, see the Security sections of the changelog):
+
+| Fixed in | Who should upgrade from an older version |
+|---|---|
+| 1.42.2 | Installations with operator accounts in the admin portal, OAuth, `[admin.ai]` with a server key, or tokens limited to reading |
+| 1.37.3 | Installations with `[oauth] enabled = true` |
+
+Not a security fix, but a reason to leave 1.44: with OAuth on a local http address (the shipped `docker-compose.yml`) 1.44 does not start, see the changelog of 1.45.
+
+Upgrade with `./deploy/install.sh update` (or `pip install --upgrade zabbix-mcp-server`); config and tokens are preserved across updates. The details of every fix are in [CHANGELOG.md](CHANGELOG.md).

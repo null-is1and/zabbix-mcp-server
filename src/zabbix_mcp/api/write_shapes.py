@@ -261,6 +261,8 @@ def problems(api_method: str, params: Any, version: str | None = None) -> list[s
                    "remove what they brought)" if method.endswith("remove") else "host_massadd with 'hosts' and 'templates'")
             found.append(f"{base}.{_NO_HOSTS[method]}: {method} links no hosts. To link templates to hosts "
                          f"or unlink them, use {how}.")
+        if method == "event.acknowledge":
+            found.extend(_acknowledge_problems(item))
         found.extend(_release_shape_problems(base, method, item, version))
         update = method.endswith(".update") or method.endswith(".massupdate")
         if method in _INTERFACE_LISTS and isinstance(item.get("interfaces"), (list, dict)):
@@ -271,6 +273,26 @@ def problems(api_method: str, params: Any, version: str | None = None) -> list[s
         if method in _INTERFACE_ITSELF:
             found.extend(_interface_problems(base, item, version, update=method.endswith(".update")))
         found.extend(_enum_problems(base, method, item))
+    return found
+
+
+def _acknowledge_problems(item: dict) -> list[str]:
+    """Parts of the event.acknowledge bitmask that need a value of their own and are
+    taken without it (seen live on 7.0): 8 (change severity) without 'severity' sets the
+    severity to 0, not classified; 32 (suppress) without 'suppress_until' suppresses nothing."""
+    try:
+        action = int(item.get("action"))
+    except (TypeError, ValueError):
+        return []
+    found: list[str] = []
+    if action & 8 and item.get("severity") in (None, ""):
+        found.append("severity: action includes 8 (change severity) and 'severity' is missing; Zabbix would set "
+                     "the severity to 0 (not classified). Give severity (0 not classified, 1 information, "
+                     "2 warning, 3 average, 4 high, 5 disaster), or leave 8 out of action.")
+    if action & 32 and item.get("suppress_until") in (None, ""):
+        found.append("suppress_until: action includes 32 (suppress) and 'suppress_until' is missing; Zabbix "
+                     "would suppress nothing. Give suppress_until (a time, e.g. now+2h, or 0 to suppress "
+                     "indefinitely), or leave 32 out of action.")
     return found
 
 
@@ -304,6 +326,9 @@ def select_problems(params: Any) -> list[str]:
     return found
 
 
+# Writes of a host that took "proxy_hostid" until 6.4. Zabbix 7.0 renamed it and does not
+# refuse the old name: the call succeeds and the host stays without a proxy (seen live on 7.0).
+_HOST_PROXY = frozenset({"host.create", "host.update", "host.massupdate"})
 _DASHBOARDS = frozenset({"dashboard.create", "dashboard.update", "templatedashboard.create", "templatedashboard.update"})
 _INDEXED = __import__("re").compile(r"^([A-Za-z_]+)\.(\d+)$")
 
@@ -311,7 +336,8 @@ _INDEXED = __import__("re").compile(r"^([A-Za-z_]+)\.(\d+)$")
 def _release_shape_problems(base: str, method: str, item: dict, version: str | None) -> list[str]:
     """Shapes that changed between releases and that Zabbix takes without a word on the
     wrong one (agent runs on 6.0): a widget field "groupids.0" is stored on 6.x and the
-    widget then shows every group; "hostgroup_rights" before 6.2 is refused bare."""
+    widget then shows every group; "hostgroup_rights" before 6.2 is refused bare;
+    "proxy_hostid" of a host is accepted and dropped from 7.0 on."""
     parsed = parse_version(version)
     if parsed is None:
         return []
@@ -327,6 +353,13 @@ def _release_shape_problems(base: str, method: str, item: dict, version: str | N
                         found.append(f"{base}.pages[{p}].widgets[{w}].fields[{f}].name: \"{m.group(0)}\" is the 7.0+ "
                                      f"form; Zabbix {version} names it \"{m.group(1)}\" (one field per value), "
                                      f"and would store the indexed name without applying it.")
+    if method in _HOST_PROXY and tuple(parsed[:2]) >= (7, 0) and "proxy_hostid" in item:
+        found.append(f"{base}.proxy_hostid: Zabbix {version} has no proxy_hostid ({method} would answer with "
+                     "success and leave the host without the proxy). Since 7.0 it is monitored_by (0 = Zabbix "
+                     "server, 1 = proxy, 2 = proxy group) with proxyid or proxy_groupid: "
+                     "{\"monitored_by\": 1, \"proxyid\": \"<proxyid>\"}, "
+                     "{\"monitored_by\": 2, \"proxy_groupid\": \"<proxy_groupid>\"}, "
+                     "or {\"monitored_by\": 0} for no proxy.")
     if method in ("usergroup.create", "usergroup.update") and tuple(parsed[:2]) < (6, 2):
         for key in ("hostgroup_rights", "templategroup_rights"):
             if key in item:

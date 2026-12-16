@@ -472,7 +472,9 @@ _GRAPH_METHODS: list[MethodDef] = [
         tool_name="graph_create",
         description=(
             "Create a new graph. Requires 'name' and 'gitems' (array of graph item objects, each "
-            "referencing an item by 'itemid'). Graphs visualize collected data."
+            "with the 'itemid' of an item and a 'color' as six hex digits - Zabbix refuses a graph "
+            "item without a color), e.g. 'gitems': [{'itemid': '<id>', 'color': '1A7C11'}]. "
+            "Graphs visualize collected data."
         ),
         read_only=False,
         params=CREATE_PARAMS,
@@ -894,7 +896,9 @@ _GRAPHPROTOTYPE_METHODS: list[MethodDef] = [
         api_method="graphprototype.create",
         tool_name="graphprototype_create",
         description=(
-            "Create a new graph prototype. Requires 'name' and 'gitems' referencing item prototypes."
+            "Create a new graph prototype. Requires 'name' and 'gitems' referencing item prototypes, "
+            "each with 'itemid' and a 'color' as six hex digits (Zabbix refuses one without a color), "
+            "e.g. 'gitems': [{'itemid': '<id>', 'color': '1A7C11'}]."
         ),
         read_only=False,
         params=CREATE_PARAMS,
@@ -1455,7 +1459,9 @@ _CONFIGURATION_METHODS: list[MethodDef] = [
             "Params: {\"format\": \"yaml\"|\"xml\"|\"json\", \"options\": {\"hosts\": [\"id\"], "
             "\"templates\": [\"id\"], \"host_groups\": [\"id\"], ...}}. Option keys: host_groups, "
             "hosts, images, maps, mediaTypes, template_groups, templates, and on Zabbix 8.0+ also "
-            "dashboards and global_regexes (before 6.2 one key 'groups' for host_groups and template_groups)."
+            "dashboards and global_regexes (before 6.2 one key 'groups' for host_groups and template_groups). "
+            "An export larger than the server's response limit is refused with its size, never returned cut: "
+            "export fewer objects per call."
         ),
         read_only=True,
         params=[
@@ -1493,7 +1499,10 @@ _CONFIGURATION_METHODS: list[MethodDef] = [
                 "Import parameters. Required keys: 'format' ('yaml', 'xml', or 'json'), "
                 "'source' (the serialized configuration data as a string), and 'rules' "
                 "(object defining create/update behavior per entity type, e.g. "
-                "{\"hosts\": {\"createMissing\": true, \"updateExisting\": true}}).",
+                "{\"hosts\": {\"createMissing\": true, \"updateExisting\": true}}). "
+                "Instead of 'source': 'source_file', the path of a UTF-8 file on the MCP server "
+                "('format' then follows from .yaml / .yml / .xml / .json); only under the directories "
+                "the operator allowed ([server] allowed_import_dirs), otherwise refused.",
                 required=True,
             ),
         ],
@@ -1503,15 +1512,21 @@ _CONFIGURATION_METHODS: list[MethodDef] = [
         tool_name="configuration_importcompare",
         description=(
             "Compare import data with existing Zabbix configuration without applying changes. "
-            "Returns a diff showing what would be created, updated, or deleted. Useful for "
-            "dry-run validation before an actual import."
+            "Returns a diff showing what would be created, updated, or deleted. Useful as a "
+            "dry run before an actual import, but only for what Zabbix's "
+            "configuration.importcompare compares (in practice templates and their content, "
+            "matched by uuid). It answers [] (the same as \"no "
+            "difference\") for a file of hosts, maps or media types, and for objects with new "
+            "uuids under a name that already exists, which the import itself then refuses as "
+            "\"already exists\". An empty answer is therefore no proof that an import will "
+            "change nothing or succeed."
         ),
         read_only=True,
         params=[
             ParamDef(
                 "params", "dict",
                 "Comparison parameters. Same structure as configuration.import: 'format', "
-                "'source', and 'rules'.",
+                "'source' (or 'source_file'), and 'rules'.",
                 required=True,
             ),
         ],

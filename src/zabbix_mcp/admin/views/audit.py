@@ -122,7 +122,7 @@ def _audit_files() -> list[Path]:
             else:
                 dated.append((match.group(2), path))
     except OSError:
-        pass
+        pass  # the directory cannot be listed: only what was found so far is shown
     files = [path for _n, path in sorted(numbered)] + [path for _d, path in sorted(dated, reverse=True)]
     if current.exists() and not current.is_symlink() and current.is_file():
         files.insert(0, current)
@@ -163,7 +163,9 @@ def _audit_records():
                         tail.append(line)
         except Exception as e:  # noqa: BLE001 - one unreadable file does not hide the others
             logger.error("Failed to read audit log %s: %s", path, e)
-        for line in tail:
+        # newest line first, like the files: the whole stream is then in the
+        # order the entries were written, backwards (see _read_audit_entries)
+        for line in reversed(tail):
             try:
                 entry = json.loads(line)
             except json.JSONDecodeError:
@@ -195,7 +197,7 @@ def _read_audit_entries(
     for entry in _audit_records():
         if action_filter and entry.get("action", "") != action_filter:
             continue
-        if needle and needle not in json.dumps(entry).lower():
+        if needle and needle not in json.dumps(entry, ensure_ascii=False).lower():
             continue
         if date_from and entry.get("timestamp", "") < date_from:
             continue
@@ -205,6 +207,11 @@ def _read_audit_entries(
 
     field, default = _SORT_KEYS.get(sort_by, _SORT_KEYS["timestamp"])
     reverse = sort_order != "asc"
+    # The sort is stable and the stamp has whole seconds: entries of the same
+    # second (a model's burst of tool calls) keep the order they have here.
+    # They arrive newest first; for an ascending view that is turned around.
+    if not reverse:
+        entries.reverse()
     entries.sort(key=lambda e: str(e.get(field, default) or default), reverse=reverse)
     total = len(entries)
     return entries[offset:offset + limit], total
