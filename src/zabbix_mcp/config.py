@@ -563,6 +563,52 @@ class ChartsConfig:
     default_output: str = "image"
 
 
+#: [telemetry].protocol -> whether the connection is encrypted
+TELEMETRY_PROTOCOLS = {"http": False, "https": True, "grpc": False, "grpc+tls": True}
+#: what OpenTelemetry itself calls OTLP over HTTP: accepted, the scheme of the address decides about TLS
+TELEMETRY_HTTP_PROTOBUF = "http/protobuf"
+#: files of [telemetry] that only a TLS connection uses
+TELEMETRY_FILES = ("certificate_file", "client_certificate_file", "client_key_file")
+
+
+@dataclass(frozen=True)
+class TelemetryConfig:
+    """Traces, metrics and logs sent to an OpenTelemetry collector (issue #128).
+
+    Off by default; needs the optional packages of the ``otel`` extra. What an
+    option leaves empty is taken from the standard ``OTEL_EXPORTER_OTLP_*``
+    environment variables, then from their defaults (docs/TELEMETRY.md).
+    """
+
+    enabled: bool = False
+    # "http", "https", "grpc" or "grpc+tls"; empty = OTEL_EXPORTER_OTLP_PROTOCOL, else HTTP,
+    # encrypted when the address is an https:// one
+    protocol: str = ""
+    # The base address of the collector. Always with http:// (plain text) or
+    # https:// (TLS) here; in the file the protocol says it, and it can be left out.
+    otlp_endpoint: str = ""
+    # PEM file of the CA that signed the collector's certificate, when it is
+    # not one of the public ones.
+    certificate_file: str = ""
+    # PEM files of this server's own certificate and key, for a receiver that
+    # asks for one (mutual TLS). Only together. All three files are used over
+    # https:// and ignored over http://.
+    client_certificate_file: str = ""
+    client_key_file: str = ""
+    # Sent with every export (gRPC: metadata). Credentials: never logged,
+    # never shown in the portal, ${ENV_VAR} is resolved in the values.
+    headers: dict[str, str] = field(default_factory=dict, repr=False)
+    traces: bool = True
+    metrics: bool = True
+    # The server's own log records, INFO and above, at [server].log_level
+    logs: bool = True
+    # Share of the traces that is kept, 0.0 to 1.0. A trace the client began
+    # follows the client's decision.
+    sample_ratio: float = 1.0
+    # service.name; empty = OTEL_SERVICE_NAME, else "zabbix-mcp-server"
+    service_name: str = ""
+
+
 @dataclass(frozen=True)
 class AdminAIConfig:
     """Admin portal AI assistant (report template generator).
@@ -577,16 +623,13 @@ class AdminAIConfig:
     # Supported providers: anthropic | openai | gemini | azure-openai | ollama | mistral | groq
     provider: str = ""
     api_key: str = ""  # supports ${ENV_VAR} expansion; optional for Ollama
-    model: str = ""  # empty = provider default (e.g. claude-sonnet-4-6)
+    model: str = ""  # empty = provider default (zabbix_mcp.admin.ai_template)
     # Custom endpoint for Ollama / Azure OpenAI / self-hosted deployments.
     # Ignored for providers with a canonical API host.
     api_base: str = ""
-    max_tokens: int = 8000
-    # Large reasoning models (Claude Opus, GPT-5) can take 90-150s for
-    # a full template; 60s was too aggressive and routinely timed out
-    # in the admin portal. 180s leaves headroom without making the UI
-    # wait forever on a truly stuck call.
-    timeout: int = 180
+    max_tokens: int = 16000
+    # A reasoning model can take minutes for a full template.
+    timeout: int = 300
 
 
 @dataclass(frozen=True)
@@ -639,6 +682,7 @@ class AppConfig:
     oauth: OAuthConfig = field(default_factory=OAuthConfig)
     reporting: ReportingConfig = field(default_factory=ReportingConfig)
     charts: ChartsConfig = field(default_factory=ChartsConfig)
+    telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     # [zabbix.X] sections that failed validation at load time and were
     # skipped (name -> human-readable reason). The admin portal shows
     # these as "config error" instead of the misleading "needs restart"
@@ -1086,6 +1130,122 @@ def _expand_tool_groups(tools: list[str]) -> list[str]:
     return list(dict.fromkeys(expanded))  # deduplicate, preserve order
 
 
+def _telemetry_config(raw: object) -> TelemetryConfig:
+    """The ``[telemetry]`` section, validated whether it is switched on or not."""
+    if raw is None:
+        return TelemetryConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("'[telemetry]' must be a table")
+
+    def text(key: str) -> str:
+        value = raw.get(key, "")
+        if value is None or value == "":
+            return ""
+        if not isinstance(value, str):
+            raise ConfigError(f"'[telemetry].{key}' must be text in quotes, got {value!r}")
+        return value.strip()
+
+    enabled = _bool_setting(raw, "enabled", False, "[telemetry]")
+    protocol = text("protocol").lower()
+    if protocol and protocol not in TELEMETRY_PROTOCOLS and protocol != TELEMETRY_HTTP_PROTOBUF:
+        raise ConfigError("'[telemetry].protocol' must be \"http\", \"https\", \"grpc\" or \"grpc+tls\", "
+                          f"got {protocol!r}")
+    ratio = raw.get("sample_ratio", 1.0)
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not 0 <= ratio <= 1:
+        raise ConfigError("'[telemetry].sample_ratio' must be a number from 0.0 to 1.0")
+    endpoint = text("otlp_endpoint")
+    if enabled:
+        endpoint = _resolve_env_vars(endpoint)
+    if endpoint and not _ENV_VAR_RE.search(endpoint):
+        endpoint = otlp_address(endpoint, protocol)
+    files = {key: text(key) for key in TELEMETRY_FILES}
+    if not endpoint.startswith("http://"):
+        # with a plain text address none of them is used, whatever they say
+        for key, path in files.items():
+            if path and not os.path.isabs(path):
+                raise ConfigError(f"'[telemetry].{key}' must be an absolute path, got {path!r}")
+        if bool(files["client_certificate_file"]) != bool(files["client_key_file"]):
+            missing = "client_key_file" if files["client_certificate_file"] else "client_certificate_file"
+            raise ConfigError(f"'[telemetry].{missing}' is missing: the client certificate and its key are "
+                              "only used together")
+    return TelemetryConfig(
+        enabled=enabled, protocol=protocol, otlp_endpoint=endpoint, **files,
+        headers=parse_telemetry_headers(raw.get("headers"), resolve=enabled),
+        traces=_bool_setting(raw, "traces", True, "[telemetry]"),
+        metrics=_bool_setting(raw, "metrics", True, "[telemetry]"),
+        logs=_bool_setting(raw, "logs", True, "[telemetry]"),
+        sample_ratio=float(ratio), service_name=text("service_name"))
+
+
+def otlp_address(endpoint: str, protocol: str) -> str:
+    """The address with its scheme, which the protocol gives when it has none.
+
+    Raises ConfigError for an address nothing could be sent to, and for one
+    that contradicts the protocol. The value is quoted only where it cannot
+    hold a credential."""
+    from urllib.parse import urlsplit
+    where = "'[telemetry].otlp_endpoint'"
+    tls = TELEMETRY_PROTOCOLS.get(protocol)
+    if tls is not None:
+        scheme = "https://" if tls else "http://"
+        if "://" not in endpoint:
+            endpoint = scheme + endpoint
+        elif endpoint.lower().startswith(("http://", "https://")) and not endpoint.lower().startswith(scheme):
+            other = {"http": "https", "https": "http", "grpc": "grpc+tls", "grpc+tls": "grpc"}[protocol]
+            raise ConfigError(f"{where} starts with {'http' if tls else 'https'}://, but protocol = \"{protocol}\" is "
+                              f"{'encrypted' if tls else 'plain text'}: use protocol = \"{other}\", or leave the "
+                              "http:// or https:// out of the address")
+    try:
+        parts = urlsplit(endpoint)
+        host, _port = parts.hostname, parts.port
+    except ValueError as e:
+        raise ConfigError(f"{where} is not a valid address: {e}") from None
+    if parts.scheme not in ("http", "https") or not host or any(c.isspace() for c in endpoint):
+        raise ConfigError(f"{where} must be the address of the collector, e.g. \"otel-collector.example.com:4318\"; "
+                          "without a protocol it has to start with http:// (plain text) or https:// (TLS)")
+    if "@" in parts.netloc:
+        raise ConfigError(f"{where} must not hold a user name or password; send credentials in [telemetry].headers")
+    if parts.query or parts.fragment:
+        raise ConfigError(f"{where} must not have a query string or fragment")
+    path = parts.path.rstrip("/")
+    if path.endswith(("/v1/traces", "/v1/metrics", "/v1/logs")):
+        raise ConfigError(f"{where} is the base address of the collector: leave out {path[path.rindex('/v1/'):]}, "
+                          "it is added for each signal")
+    if protocol.startswith("grpc") and path:
+        raise ConfigError(f"{where} cannot have a path with protocol = \"{protocol}\" (got {path!r})")
+    # the scheme in lower case: what reads the address later looks for "http://"
+    scheme, sep, rest = endpoint.partition("://")
+    return scheme.lower() + sep + rest
+
+
+_HEADER_NAME_RE = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}")
+
+
+def parse_telemetry_headers(value: object, *, resolve: bool) -> dict[str, str]:
+    """``[telemetry].headers`` as a mapping; *resolve* replaces ``${VAR}``.
+    A message names the header, never its value: that is a credential."""
+    if value is None or value == "":
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError("'[telemetry].headers' must be a table of names and values, "
+                          "e.g. { Authorization = \"Bearer ${OTLP_TOKEN}\" }")
+    headers: dict[str, str] = {}
+    for name, content in value.items():
+        if not _HEADER_NAME_RE.fullmatch(str(name)):
+            raise ConfigError(f"'[telemetry].headers': {str(name)[:40]!r} is not a header name")
+        if str(name).lower() in (other.lower() for other in headers):
+            raise ConfigError(f"'[telemetry].headers' has {name} twice (letter case does not count)")
+        if not isinstance(content, str):
+            raise ConfigError(f"'[telemetry].headers': the value of {name} must be text in quotes")
+        content = (_resolve_env_vars(content) if resolve else content).strip()
+        if not all(" " <= ch <= "~" for ch in content):
+            raise ConfigError(f"'[telemetry].headers': the value of {name} may hold printable ASCII characters only")
+        if not content:
+            raise ConfigError(f"'[telemetry].headers': the value of {name} is empty")
+        headers[str(name)] = content
+    return headers
+
+
 class ConfigError(Exception):
     """Raised when configuration is invalid."""
 
@@ -1439,8 +1599,8 @@ def load_config(path: str | Path) -> AppConfig:
         api_key=str(ai_raw.get("api_key", "") or "").strip(),
         model=str(ai_raw.get("model", "") or "").strip(),
         api_base=str(ai_raw.get("api_base", "") or "").strip(),
-        max_tokens=_int_setting(ai_raw, "max_tokens", 8000, "[admin.ai]"),
-        timeout=_int_setting(ai_raw, "timeout", 180, "[admin.ai]"),
+        max_tokens=_int_setting(ai_raw, "max_tokens", 16000, "[admin.ai]"),
+        timeout=_int_setting(ai_raw, "timeout", 300, "[admin.ai]"),
     )
 
     # Optional [oauth] block for the embedded OAuth 2.1 AS. Missing
@@ -1572,4 +1732,5 @@ def load_config(path: str | Path) -> AppConfig:
         skipped_zabbix_servers=dict(skipped_servers),
         reporting=reporting_cfg,
         charts=charts_cfg,
+        telemetry=_telemetry_config(raw.get("telemetry")),
     )
