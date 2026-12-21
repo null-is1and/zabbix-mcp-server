@@ -645,7 +645,7 @@ class AdminApp:
         r = self.reloader
         if r.outside_pending:
             # the save itself is on disk, but the file also holds edits made by hand
-            # that nobody asked to apply: nothing is applied until "Apply now"
+            # that nobody asked to apply: nothing is applied until "Apply Now"
             return (f"{text} config.toml also holds changes made outside the portal that were "
                     "never applied, so this save waits with them (a token change is in effect). "
                     "\"Apply now\" at the top of the page applies all of it."), "warning"
@@ -1105,7 +1105,7 @@ class AdminApp:
     async def _check_updates(self, request: Request) -> Response:
         """Force a fresh GitHub release poll, bypassing the throttle.
 
-        Wired to the "Check now" button on the admin portal header.
+        Wired to the "Check Now" button on the admin portal header.
         Any logged-in user may trigger it - the GitHub API is public
         and the result is the same for every operator. CSRF check is
         enforced by ``_CsrfMiddleware`` since this is a POST.
@@ -1178,7 +1178,8 @@ class AdminApp:
         if (not verify_password_timed(password, (user_data or {}).get("password_hash") or None)
                 or not user_data or user_disabled(user_data)):
             self.rate_limiter.record_attempt(client_ip)
-            logger.warning("Failed login attempt for user '%s' from %s", username, client_ip)
+            # people type their password there
+            logger.warning("Failed login attempt for user '%s' from %s", username, client_ip, extra={"not_sent": (0,)})
             write_audit("login_failure", user=username, ip=client_ip)
             return self.render("login.html", request, {
                 "username": username[:64],       # what was typed stays in the field

@@ -112,6 +112,42 @@ for _gname, _gtools in TOOL_GROUPS.items():
     })
 
 
+def telemetry_active(admin_app) -> dict:
+    """What [telemetry] sends at all, for _telemetry_switches.html."""
+    from zabbix_mcp.token_store import TELEMETRY_SIGNALS
+    telemetry = getattr(admin_app.config, "telemetry", None)
+    enabled = bool(getattr(telemetry, "enabled", False))
+    return {"enabled": enabled,
+            "values_on": [s for s in TELEMETRY_SIGNALS if enabled and getattr(telemetry, s, False)]}
+
+
+def telemetry_submitted(form, role: str) -> dict[str, bool]:
+    """signal -> switched on, for the signals the form had a switch for. One
+    that was greyed out is not in the form, and not in here: it stays as it is.
+    Only an admin decides what is seen of a caller (as about [telemetry]
+    itself): from any other role nothing is taken."""
+    if role != "admin":
+        return {}
+    from zabbix_mcp.token_store import TELEMETRY_SIGNALS
+    offered = str(form.get("_telemetry_fields", "") or "").split(",")
+    return {s: f"telemetry_{s}" in form for s in TELEMETRY_SIGNALS if s in offered}
+
+
+def store_telemetry(table, submitted: dict[str, bool]) -> None:
+    """Into a [tokens.<id>] or [oauth_clients.<id>] table; on is the default and
+    is written only over a value that is there."""
+    for signal, included in submitted.items():
+        key = f"telemetry_{signal}"
+        if not included or key in table:
+            table[key] = included
+
+
+def telemetry_values(source, submitted: dict[str, bool] | None = None) -> dict[str, bool]:
+    """signal -> switched on, of a TokenInfo (or None: the defaults), with what a refused form held."""
+    from zabbix_mcp.token_store import TELEMETRY_SIGNALS
+    return {s: getattr(source, f"telemetry_{s}", True) is not False for s in TELEMETRY_SIGNALS} | (submitted or {})
+
+
 def _get_global_context(admin_app) -> dict:
     """Read global disabled_tools and allowed_hosts from config for token templates."""
     disabled_tools: list[str] = []
@@ -154,6 +190,7 @@ def _get_global_context(admin_app) -> dict:
     existing_token_names = [t.name for t in admin_app.token_store.list_tokens()]
 
     return {
+        "telemetry_active": telemetry_active(admin_app),
         "disabled_groups": [g for g in disabled_tools if g in _ALL_GROUPS],
         "disabled_tools_list": disabled_tools,
         "expanded_disabled": expanded_disabled,
@@ -275,7 +312,7 @@ async def token_create(request: Request) -> Response:
     return_to = _safe_return_to(request.query_params.get("return_to") or "")
 
     if request.method == "GET":
-        ctx = {"active": "tokens", "return_to": return_to}
+        ctx = {"active": "tokens", "return_to": return_to, "telemetry_values": telemetry_values(None)}
         # Optional clone-from-existing source: /tokens/create?duplicate_from=<id>
         # pre-fills every field from the source token under a "(copy)"
         # name suffix. Operator adjusts and saves -> brand new token id
@@ -295,6 +332,10 @@ async def token_create(request: Request) -> Response:
                 ctx["form_allow_raw_json"] = bool(getattr(src, "allow_raw_json", False))
                 ctx["form_allow_report"] = bool(getattr(src, "allow_report", True))
                 ctx["form_allow_report_email"] = bool(getattr(src, "allow_report_email", False))
+                ctx["form_allow_metrics"] = bool(getattr(src, "allow_metrics", False))
+                ctx["telemetry_values"] = telemetry_values(src)
+                # what is greyed out is not in the form: the copy takes it from its source
+                ctx["duplicated_from"] = src.id
                 ctx["form_timezone"] = getattr(src, "timezone", None) or ""
                 ctx["duplicated_from_name"] = src.name
         ctx.update(_get_global_context(admin_app))
@@ -309,6 +350,7 @@ async def token_create(request: Request) -> Response:
     # in another tab sharing the same origin.
     return_to = _safe_return_to(str(form.get("return_to", return_to) or return_to))
     name = str(form.get("name", "")).strip()
+    copied_from = admin_app.token_store.get_token(str(form.get("_duplicated_from", "") or ""))
     # Re-render context that preserves what the operator already typed
     # so a validation failure does not wipe the whole form.
     def _err(msg: str) -> Response:
@@ -323,6 +365,9 @@ async def token_create(request: Request) -> Response:
             "form_allow_raw_json": "allow_raw_json" in form,
             "form_allow_report": "allow_report" in form,
             "form_allow_report_email": "allow_report_email" in form,
+            "form_allow_metrics": "allow_metrics" in form,
+            "telemetry_values": telemetry_values(copied_from, telemetry_submitted(form, session.role)),
+            "duplicated_from": copied_from.id if copied_from is not None else "",
             "form_scopes": str(form.get("scopes", "") or ""),
             "form_allowed_servers": str(form.get("allowed_servers", "") or ""),
             "form_timezone": str(form.get("timezone", "") or ""),
@@ -364,6 +409,9 @@ async def token_create(request: Request) -> Response:
     allow_raw_json = "allow_raw_json" in form
     allow_report = "allow_report" in form
     allow_report_email = "allow_report_email" in form
+    # a token that reads /metrics sees every caller and how the server is set
+    # up: an admin's decision, like [telemetry]
+    allow_metrics = "allow_metrics" in form and session.role == "admin"
     allowed_ips_raw = str(form.get("ip_allowlist", "")).strip()
     allowed_ips = [ip.strip() for ip in allowed_ips_raw.split("\n") if ip.strip()] if allowed_ips_raw else None
     # Validate every IP / CIDR before write so a typo cannot park a
@@ -464,6 +512,11 @@ async def token_create(request: Request) -> Response:
         token_data["allow_report"] = False
     if allow_report_email:
         token_data["allow_report_email"] = True
+    if allow_metrics:
+        token_data["allow_metrics"] = True
+    for signal, included in telemetry_values(copied_from, telemetry_submitted(form, session.role)).items():
+        if not included:
+            token_data[f"telemetry_{signal}"] = False
     if timezone_name:
         token_data["timezone"] = timezone_name
 
@@ -579,6 +632,9 @@ async def token_detail(request: Request) -> Response:
         if "_report_fields" in form:
             updates["allow_report"] = "allow_report" in form
             updates["allow_report_email"] = "allow_report_email" in form
+        # GET /metrics (#127), by the same rule
+        if "_metrics_field" in form and session.role == "admin":
+            updates["allow_metrics"] = "allow_metrics" in form
 
         allowed_ips_raw = str(form.get("ip_allowlist", "")).strip()
         if allowed_ips_raw:
@@ -652,6 +708,7 @@ async def token_detail(request: Request) -> Response:
                     tokens_section[token_id][k] = v
                 for k in removals:
                     tokens_section[token_id].pop(k, None)
+                store_telemetry(tokens_section[token_id], telemetry_submitted(form, session.role))
                 from zabbix_mcp.admin.config_writer import save_config_document
                 save_config_document(admin_app.config_path, doc)
                 _reload_tokens(admin_app)
@@ -682,6 +739,7 @@ def _render_detail(admin_app, request: Request, session, token, form=None, error
         "token": token,
         "token_id": token_id,
         "config_mtime": config_mtime(admin_app.config_path),
+        "telemetry_values": telemetry_values(token, telemetry_submitted(form, session.role) if form is not None else None),
     }
     if form is not None:
         from dataclasses import replace
@@ -701,6 +759,8 @@ def _render_detail(admin_app, request: Request, session, token, form=None, error
         if "_report_fields" in form:
             typed.allow_report = "allow_report" in form
             typed.allow_report_email = "allow_report_email" in form
+        if "_metrics_field" in form and session.role == "admin":
+            typed.allow_metrics = "allow_metrics" in form
         if "allowed_servers" in form:
             # an empty selection stays empty: that is what was refused
             typed.allowed_servers = [s.strip() for s in str(form.get("allowed_servers", "") or "").split(",") if s.strip()]
