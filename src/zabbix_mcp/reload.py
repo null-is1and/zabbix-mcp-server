@@ -69,7 +69,10 @@ SETTINGS: dict[str, tuple[str, str, str]] = {
     "server.port": (RESTART, "Port", _SOCKET),
     "server.log_level": (LIVE, "Log level", ""),
     "server.log_file": (LIVE, "Log file", ""),
-    "server.auth_token": (RESTART, "Legacy auth_token", "it is read once at start; use [tokens.*], which apply at once"),
+    "server.auth_token": (RESTART, "Legacy auth_token",
+                          "it is read at start: a new value then replaces the one in [tokens.legacy], and a "
+                          "removed line does not end that token (delete it on the Tokens page); "
+                          "use [tokens.*], which apply at once"),
     "server.rate_limit": (LIVE, "Rate limit", ""),
     "server.tools": (RESTART, "Enabled tools", _CATALOG),
     "server.disabled_tools": (RESTART, "Disabled tools", _CATALOG),
@@ -103,6 +106,8 @@ SETTINGS: dict[str, tuple[str, str, str]] = {
     "server.health_check_interval": (LIVE, "Health check interval", ""),
     "server.health_check_timeout": (LIVE, "Health check timeout", ""),
     "server.usage_stats": (LIVE, "Usage statistics", ""),
+    "server.tasks_over_restart": (RESTART, "Tasks kept over a restart",
+                                  "the directory of task files is opened when the server starts"),
     "server.allow_user_token": (LIVE, "Caller's Zabbix token", ""),
     "server.mask_secrets": (LIVE, "Mask secrets in answers", ""),
     "server.audit_tool_calls": (LIVE, "Tool calls in the audit log", ""),
@@ -113,6 +118,7 @@ SETTINGS: dict[str, tuple[str, str, str]] = {
     "reporting.link_ttl": (LIVE, "Report link lifetime", ""),
     "reporting.link_max_reports": (LIVE, "Reports kept for download", ""),
     "reporting.download_urls": (LIVE, "Report download links", ""),
+    "reporting.links_over_restart": (LIVE, "Report links kept over a restart", ""),
     # [charts]
     "charts.links": (LIVE, "Chart links", ""),
     "charts.link_ttl": (LIVE, "Chart link lifetime", ""),
@@ -130,6 +136,19 @@ SETTINGS: dict[str, tuple[str, str, str]] = {
     "reporting.email.verify_tls": (LIVE, "SMTP certificate check", ""),
     "reporting.email.timeout": (LIVE, "SMTP timeout", ""),
     "reporting.email.allowed_recipients": (LIVE, "Allowed recipients", ""),
+    # [telemetry]
+    "telemetry.enabled": (LIVE, "OpenTelemetry export", ""),
+    "telemetry.protocol": (LIVE, "OTLP protocol", ""),
+    "telemetry.otlp_endpoint": (LIVE, "OTLP endpoint", ""),
+    "telemetry.certificate_file": (LIVE, "OTLP CA certificate", ""),
+    "telemetry.client_certificate_file": (LIVE, "OTLP client certificate", ""),
+    "telemetry.client_key_file": (LIVE, "OTLP client key", ""),
+    "telemetry.headers": (LIVE, "OTLP headers", ""),
+    "telemetry.traces": (LIVE, "OTLP traces", ""),
+    "telemetry.metrics": (LIVE, "OTLP metrics", ""),
+    "telemetry.logs": (LIVE, "OTLP logs", ""),
+    "telemetry.sample_ratio": (LIVE, "Trace sample ratio", ""),
+    "telemetry.service_name": (LIVE, "Telemetry service name", ""),
     # [admin.ai]
     "admin.ai.enabled": (LIVE, "AI template generator", ""),
     "admin.ai.provider": (LIVE, "AI provider", ""),
@@ -146,11 +165,25 @@ SETTINGS: dict[str, tuple[str, str, str]] = {
     "oauth.auth_code_ttl_seconds": (LIVE, "OAuth authorization code lifetime", ""),
     "oauth.access_token_ttl_seconds": (LIVE, "OAuth access token lifetime", ""),
     "oauth.refresh_token_ttl_seconds": (LIVE, "OAuth refresh token lifetime", ""),
+    "oauth.persist_refresh_tokens": (RESTART, "OAuth sign-ins kept over a restart",
+                                     "the file of refresh tokens is opened when the server starts"),
     # [admin] - not part of AppConfig, read from the file
     "admin.enabled": (RESTART, "Admin portal", "the portal is started with the server"),
     "admin.port": (RESTART, "Admin portal port", _SOCKET),
     "admin.update_check_enabled": (LIVE, "Update check", ""),
+    "admin.sessions_over_restart": (RESTART, "Portal sign-ins kept over a restart",
+                                    "the file of portal sign-ins is opened when the server starts"),
 }
+
+# [limits]: one entry per option of zabbix_mcp.limits.LIMITS. A limit is a
+# constant that is read when it is used, so it applies at once unless its
+# entry says that something built at start holds the value.
+from zabbix_mcp import limits as _limits
+
+SETTINGS.update({
+    f"limits.{entry.name}": (RESTART if entry.restart else LIVE, f"Limit: {entry.label}", entry.restart_why)
+    for entry in _limits.LIMITS
+})
 
 #: Whole sections that are taken over as they are.
 LIVE_SECTIONS: dict[str, str] = {
@@ -161,7 +194,7 @@ LIVE_SECTIONS: dict[str, str] = {
     "report_templates": "Report templates",
 }
 
-_SECRET_WORDS = ("password", "token", "api_key", "secret")
+_SECRET_WORDS = ("password", "token", "api_key", "secret", "headers")
 
 
 def mode_of(key: str) -> str:
@@ -177,7 +210,8 @@ def restart_keys(section: str) -> set[str]:
 
 def _show(key: str, value: Any) -> str:
     """*value* as the portal and the log may print it."""
-    if any(word in key.rsplit(".", 1)[-1] for word in _SECRET_WORDS):
+    # (a limit is a number, also when its name says what it counts: tokens, passwords)
+    if not key.startswith("limits.") and any(word in key.rsplit(".", 1)[-1] for word in _SECRET_WORDS):
         return "(set)" if value else "(not set)"
     if value is None or value == "" or value == []:
         return "(not set)"
@@ -269,6 +303,7 @@ def _admin_values(raw: dict) -> dict[str, Any]:
         "admin.enabled": enabled,
         "admin.port": section.get("port", 9090),
         "admin.update_check_enabled": _parse_bool(section.get("update_check_enabled", True), True) is not False,
+        "admin.sessions_over_restart": _parse_bool(section.get("sessions_over_restart", True), True) is not False,
     }
 
 
@@ -307,8 +342,10 @@ class ConfigReloader:
             "reporting": copy.deepcopy(config.reporting),
             "reporting.email": copy.deepcopy(config.reporting.email),
             "charts": copy.deepcopy(config.charts),
+            "telemetry": copy.deepcopy(config.telemetry),
             "admin.ai": copy.deepcopy(config.admin_ai),
             "oauth": copy.deepcopy(config.oauth),
+            "limits": copy.deepcopy(config.limits),
         }
         raw = _raw(config_path) if config_path else {}
         self._boot_admin = _admin_values(raw)
@@ -481,8 +518,10 @@ class ConfigReloader:
             ("reporting", self.config.reporting, new.reporting),
             ("reporting.email", self.config.reporting.email, new.reporting.email),
             ("charts", self.config.charts, new.charts),
+            ("telemetry", self.config.telemetry, new.telemetry),
             ("admin.ai", self.config.admin_ai, new.admin_ai),
             ("oauth", self.config.oauth, new.oauth),
+            ("limits", self.config.limits, new.limits),
         ]
         for section, running, fresh in pairs:
             boot = self._boot[section]
@@ -505,6 +544,13 @@ class ConfigReloader:
                 elif getattr(boot, f.name) != value:
                     result.pending.append(Change(
                         key, label, _show(key, getattr(boot, f.name)), _show(key, value), why))
+
+        # [limits]: the constants take the new values here, not in a hook, so
+        # that a portal that runs without the server's hooks applies them too.
+        # Only what changed is set: every other constant keeps what it has.
+        changed_limits = {key.split(".", 1)[1] for key in changed if key.startswith("limits.")}
+        if changed_limits:
+            _limits.apply({name: getattr(self.config.limits, name) for name in changed_limits})
 
         # [admin]: the port and the switch wait, the rest is read from the file
         admin_now = _admin_values(raw)

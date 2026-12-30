@@ -53,18 +53,22 @@ button only renders when `is_ai_enabled()` returns True.
 
 from __future__ import annotations
 
+import functools
 import http.client
 import json
 import logging
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 from urllib import request as urllib_request
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
+
+from zabbix_mcp.admin.log_text import log_safe
 
 logger = logging.getLogger("zabbix_mcp.admin.ai")
 
@@ -252,6 +256,25 @@ Produce the Jinja2 template now. Respond with only the template body.
 # ---------------------------------------------------------------------------
 
 
+#: Thinking counts as output with most current models: 8000 left little for the template.
+DEFAULT_MAX_TOKENS = 16000
+DEFAULT_TIMEOUT = 300
+
+
+def _http_error(label: str, code: int) -> AIProviderError:
+    hint = {401: ": check the API key", 403: ": the API key may not use this model, or the model name is wrong. Check the key, or clear the "
+                 "Model field",
+            404: ": the model may have been switched off by the provider. Clear the Model field to use "
+                 "the current default, or enter another one",
+            429: ": the limit of the account is reached, try again later"}.get(code, "")
+    return AIProviderError(f"{label} API returned HTTP {code}{hint} (details in the server log)")
+
+
+def _cut_off(label: str) -> AIProviderError:
+    return AIProviderError(f"{label} reached the output limit before the template was complete. Raise Max Tokens in "
+                           "Settings - AI Template Generation, or ask for a shorter report")
+
+
 class LLMProvider(Protocol):
     """Anything with a `.generate(system, user) -> str` method will do."""
 
@@ -269,9 +292,9 @@ class AnthropicProvider:
     """
 
     api_key: str
-    model: str = "claude-sonnet-4-6"
-    max_tokens: int = 8000
-    timeout: int = 180
+    model: str = ""
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    timeout: int = DEFAULT_TIMEOUT
 
     def generate(self, system: str, user: str) -> str:
         payload = {
@@ -290,21 +313,18 @@ class AnthropicProvider:
             },
             method="POST",
         )
-        try:
-            with _open(req, self.timeout, getattr(self, "public_only", False)) as resp:
-                data = json.loads(resp.read())
-        except HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:500]
-            logger.warning("AI provider returned %s: %s", exc.code, body)
-            raise AIProviderError(f"Anthropic API returned HTTP {exc.code} (details in the server log)") from exc
-        except URLError as exc:
-            raise AIProviderError(f"Anthropic API unreachable: {exc.reason}") from exc
+        data = _post_json(req, self.timeout, "Anthropic", getattr(self, "public_only", False))
 
         # Messages API returns {"content": [{"type": "text", "text": ...}], ...}
+        if data.get("stop_reason") == "max_tokens":
+            raise _cut_off("Anthropic")
+        if data.get("stop_reason") == "refusal":
+            raise AIProviderError("Anthropic: the model declined this request. Describe the report in other words, "
+                                  "or enter another model")
         parts = data.get("content") or []
         text_pieces = [p.get("text", "") for p in parts if p.get("type") == "text"]
         if not text_pieces:
-            logger.warning("%s: %s", f"Anthropic API returned no text content", json.dumps(data)[:300])
+            logger.warning("%s: %s", f"Anthropic API returned no text content", json.dumps(data)[:300], extra={"not_sent": (1,)})
             raise AIProviderError(
                 f"Anthropic API returned no text content (details in the server log)"
             )
@@ -313,7 +333,7 @@ class AnthropicProvider:
 
 @dataclass(frozen=True)
 class OpenAIProvider:
-    """GPT (4o/5) via the Chat Completions API.
+    """GPT via the Chat Completions API.
 
     Also reused for OpenAI-compatible endpoints (Ollama, Mistral,
     Groq) by passing a different ``base_url``. The wire format is
@@ -321,9 +341,9 @@ class OpenAIProvider:
     """
 
     api_key: str
-    model: str = "gpt-5"
-    max_tokens: int = 8000
-    timeout: int = 180
+    model: str = ""
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    timeout: int = DEFAULT_TIMEOUT
     base_url: str = "https://api.openai.com/v1"
     # Human-readable label for error messages (e.g. "OpenAI", "Ollama").
     label: str = "OpenAI"
@@ -343,7 +363,7 @@ class OpenAIProvider:
         # Some OpenAI-compatible backends (Ollama, older forks)
         # reject `max_completion_tokens` and only accept the legacy
         # `max_tokens` key. Use the legacy key except for canonical
-        # OpenAI where the new one is required for gpt-5.
+        # OpenAI, where reasoning models take the new one only.
         token_key = self._token_key()
         payload = {
             "model": self.model,
@@ -362,24 +382,16 @@ class OpenAIProvider:
             headers=headers,
             method="POST",
         )
-        try:
-            with _open(req, self.timeout, getattr(self, "public_only", False)) as resp:
-                data = json.loads(resp.read())
-        except HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:500]
-            logger.warning("AI provider returned %s: %s", exc.code, body)
-            raise AIProviderError(f"{self.label} API returned HTTP {exc.code} (details in the server log)") from exc
-        except URLError as exc:
-            if self.public_only:      # a caller's endpoint: a closed port and a private address answer alike
-                raise AIProviderError("the AI endpoint is not reachable at a public address") from exc
-            raise AIProviderError(f"{self.label} API unreachable: {exc.reason}") from exc
+        data = _post_json(req, self.timeout, self.label, self.public_only)
 
         choices = data.get("choices") or []
         if not choices:
-            logger.warning("%s: %s", f"{self.label} API returned no choices", json.dumps(data)[:300])
+            logger.warning("%s: %s", f"{self.label} API returned no choices", json.dumps(data)[:300], extra={"not_sent": (1,)})
             raise AIProviderError(
                 f"{self.label} API returned no choices (details in the server log)"
             )
+        if choices[0].get("finish_reason") == "length":
+            raise _cut_off(self.label)
         msg = (choices[0].get("message") or {}).get("content", "")
         if not msg:
             raise AIProviderError(f"{self.label} API returned empty content")
@@ -392,14 +404,14 @@ class GeminiProvider:
 
     Request shape differs from the OpenAI/Anthropic APIs: Google
     embeds the system prompt as ``systemInstruction`` and the user
-    message as ``contents[].parts[].text``. Auth is via the ``key``
-    query parameter.
+    message as ``contents[].parts[].text``. Auth is via the
+    ``x-goog-api-key`` header.
     """
 
     api_key: str
-    model: str = "gemini-2.0-flash"
-    max_tokens: int = 8000
-    timeout: int = 180
+    model: str = ""
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    timeout: int = DEFAULT_TIMEOUT
 
     def generate(self, system: str, user: str) -> str:
         payload = {
@@ -413,36 +425,32 @@ class GeminiProvider:
                 "maxOutputTokens": self.max_tokens,
             },
         }
+        # The key goes in a header, not in the address: an address is quoted in
+        # error texts and proxy logs. The model is a setting somebody typed.
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self.api_key}"
+            f"{quote(self.model)}:generateContent"
         )
         req = urllib_request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"content-type": "application/json"},
+            headers={"content-type": "application/json", "x-goog-api-key": self.api_key},
             method="POST",
         )
-        try:
-            with _open(req, self.timeout, getattr(self, "public_only", False)) as resp:
-                data = json.loads(resp.read())
-        except HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:500]
-            logger.warning("AI provider returned %s: %s", exc.code, body)
-            raise AIProviderError(f"Gemini API returned HTTP {exc.code} (details in the server log)") from exc
-        except URLError as exc:
-            raise AIProviderError(f"Gemini API unreachable: {exc.reason}") from exc
+        data = _post_json(req, self.timeout, "Gemini", getattr(self, "public_only", False))
 
         candidates = data.get("candidates") or []
         if not candidates:
-            logger.warning("%s: %s", f"Gemini API returned no candidates", json.dumps(data)[:300])
+            logger.warning("%s: %s", f"Gemini API returned no candidates", json.dumps(data)[:300], extra={"not_sent": (1,)})
             raise AIProviderError(
                 f"Gemini API returned no candidates (details in the server log)"
             )
+        if candidates[0].get("finishReason") == "MAX_TOKENS":
+            raise _cut_off("Gemini")
         parts = ((candidates[0].get("content") or {}).get("parts") or [])
         text_pieces = [p.get("text", "") for p in parts if p.get("text")]
         if not text_pieces:
-            logger.warning("%s: %s", f"Gemini API returned no text parts", json.dumps(data)[:300])
+            logger.warning("%s: %s", f"Gemini API returned no text parts", json.dumps(data)[:300], extra={"not_sent": (1,)})
             raise AIProviderError(
                 f"Gemini API returned no text parts (details in the server log)"
             )
@@ -454,15 +462,15 @@ class AzureOpenAIProvider:
     """Azure OpenAI Service via its deployment-scoped chat endpoint.
 
     The operator must set ``api_base`` to the deployment URL, e.g.
-    ``https://my-resource.openai.azure.com/openai/deployments/gpt-5``.
+    ``https://my-resource.openai.azure.com/openai/deployments/my-deployment``.
     Unlike vanilla OpenAI this uses the ``api-key`` header and
     requires the ``api-version`` query parameter.
     """
 
     api_key: str
     model: str = ""  # informational; Azure routes by deployment in URL
-    max_tokens: int = 8000
-    timeout: int = 180
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    timeout: int = DEFAULT_TIMEOUT
     base_url: str = ""
     api_version: str = "2024-10-21"
     public_only: bool = False
@@ -474,7 +482,8 @@ class AzureOpenAIProvider:
                 "(https://{resource}.openai.azure.com/openai/deployments/{deployment})"
             )
         payload = {
-            "max_tokens": self.max_tokens,
+            # reasoning models (GPT-5 and later) refuse max_tokens; the others take both
+            "max_completion_tokens": self.max_tokens,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -490,24 +499,16 @@ class AzureOpenAIProvider:
             },
             method="POST",
         )
-        try:
-            with _open(req, self.timeout, getattr(self, "public_only", False)) as resp:
-                data = json.loads(resp.read())
-        except HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:500]
-            logger.warning("AI provider returned %s: %s", exc.code, body)
-            raise AIProviderError(f"Azure OpenAI API returned HTTP {exc.code} (details in the server log)") from exc
-        except URLError as exc:
-            if self.public_only:      # a caller's endpoint: a closed port and a private address answer alike
-                raise AIProviderError("the AI endpoint is not reachable at a public address") from exc
-            raise AIProviderError(f"Azure OpenAI API unreachable: {exc.reason}") from exc
+        data = _post_json(req, self.timeout, "Azure OpenAI", self.public_only)
 
         choices = data.get("choices") or []
         if not choices:
-            logger.warning("%s: %s", f"Azure OpenAI returned no choices", json.dumps(data)[:300])
+            logger.warning("%s: %s", f"Azure OpenAI returned no choices", json.dumps(data)[:300], extra={"not_sent": (1,)})
             raise AIProviderError(
                 f"Azure OpenAI returned no choices (details in the server log)"
             )
+        if choices[0].get("finish_reason") == "length":
+            raise _cut_off("Azure OpenAI")
         msg = (choices[0].get("message") or {}).get("content", "")
         if not msg:
             raise AIProviderError("Azure OpenAI returned empty content")
@@ -515,18 +516,21 @@ class AzureOpenAIProvider:
 
 
 # Provider registry: supported names + default model + default base_url.
+# The one place that names a model: the portal takes its hints from here. Compared
+# with the providers' own lists of models and shutdown dates in 2026-12; an alias
+# ("-latest") is used where the provider documents one, it does not get switched off.
 # Empty base_url means "use the provider's canonical hardcoded URL or
 # require the operator to supply api_base" (Azure). Empty model means
 # "fall back to provider's default" which get_provider resolves.
 PROVIDER_DEFAULTS: dict[str, tuple[str, str]] = {
     # name: (default base_url, default model)
-    "anthropic": ("", "claude-sonnet-4-6"),
-    "openai": ("https://api.openai.com/v1", "gpt-5"),
-    "gemini": ("", "gemini-2.0-flash"),
+    "anthropic": ("", "claude-sonnet-5-5"),
+    "openai": ("https://api.openai.com/v1", "gpt-6.2-sol"),
+    "gemini": ("", "gemini-flash-latest"),
     "azure-openai": ("", ""),  # api_base + deployment name required
     "ollama": ("http://localhost:11434/v1", "llama3.2"),
     "mistral": ("https://api.mistral.ai/v1", "mistral-small-latest"),
-    "groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+    "groq": ("https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
 }
 SUPPORTED_PROVIDERS = frozenset(PROVIDER_DEFAULTS.keys())
 # Providers where api_key may be empty (self-hosted with no auth).
@@ -541,6 +545,17 @@ class _NoRedirects(urllib_request.HTTPRedirectHandler):
         return None
 
 
+#: Bytes of one reply of an AI endpoint. A template of 16000 output tokens is
+#: about 100 KiB of JSON; an endpoint a caller names could send without end.
+MAX_REPLY_BYTES = 32 * 1024 * 1024
+#: The whole call (connect, request, reply) may take this many times the
+#: configured timeout. The timeout itself is per socket operation: an endpoint
+#: that sends one byte now and then never ran into it.
+TOTAL_DEADLINE_FACTOR = 3
+#: Bytes read of an error reply: 500 characters of it are logged.
+_ERROR_BODY_BYTES = 4096
+
+
 def _public_peer(sock) -> None:
     import ipaddress
     address = sock.getpeername()[0]
@@ -549,37 +564,173 @@ def _public_peer(sock) -> None:
         raise AIProviderError("the AI endpoint is not reachable at a public address")
 
 
-class _PublicHTTPConnection(http.client.HTTPConnection):
+class _Call:
+    """One call to an AI endpoint: its sockets, and the moment it must be over.
+
+    ``with`` starts the clock; at the deadline every socket of the call is shut
+    down, which ends whatever read or write was waiting on it.
+    """
+
+    def __init__(self, timeout: float, public_only: bool = False) -> None:
+        self.public_only = public_only
+        self.deadline = max(1.0, float(timeout)) * TOTAL_DEADLINE_FACTOR
+        self.expired = False
+        self._sockets: list = []
+        self._lock = threading.Lock()
+        self._timer: threading.Timer | None = None
+
+    def __enter__(self) -> "_Call":
+        self._timer = threading.Timer(self.deadline, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+
+    def track(self, sock) -> None:
+        with self._lock:
+            if self.expired:
+                sock.close()
+                raise TimeoutError("the call is past its deadline")
+            self._sockets.append(sock)
+
+    def _expire(self) -> None:
+        import socket
+        with self._lock:
+            self.expired = True
+            sockets, self._sockets = self._sockets, []
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except (OSError, ValueError):
+                pass  # already closed, or handed over to TLS: the socket made from it is in the list too
+
+
+class _CallHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, call: _Call, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._call = call
+
     def connect(self):
         super().connect()
-        _public_peer(self.sock)
+        if self._call.public_only:
+            _public_peer(self.sock)
+        self._call.track(self.sock)
 
 
-class _PublicHTTPSConnection(http.client.HTTPSConnection):
+class _CallHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, call: _Call, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._call = call
+
     def connect(self):
-        super().connect()
-        _public_peer(self.sock)
+        # What HTTPSConnection.connect does, in steps: the address is checked
+        # before anything is sent, and the TLS socket is known to the call
+        # before its handshake (a handshake fed byte by byte is a wait too).
+        http.client.HTTPConnection.connect(self)
+        if self._call.public_only:
+            _public_peer(self.sock)
+        tls = self._context.wrap_socket(
+            self.sock, server_hostname=self._tunnel_host or self.host, do_handshake_on_connect=False)
+        self.sock = tls
+        self._call.track(tls)
+        tls.do_handshake()
 
 
-class _PublicHTTPHandler(urllib_request.HTTPHandler):
+class _CallHTTPHandler(urllib_request.HTTPHandler):
+    def __init__(self, call: _Call) -> None:
+        super().__init__()
+        self._call = call
+
     def http_open(self, req):
-        return self.do_open(_PublicHTTPConnection, req)
+        return self.do_open(functools.partial(_CallHTTPConnection, call=self._call), req)
 
 
-class _PublicHTTPSHandler(urllib_request.HTTPSHandler):
+class _CallHTTPSHandler(urllib_request.HTTPSHandler):
+    def __init__(self, call: _Call) -> None:
+        super().__init__()
+        self._call = call
+
     def https_open(self, req):
-        return self.do_open(_PublicHTTPSConnection, req, context=self._context)
+        return self.do_open(functools.partial(_CallHTTPSConnection, call=self._call), req, context=self._context)
 
 
-def _open(req, timeout: int, public_only: bool = False):
+def _open(req, timeout: int, public_only: bool = False, call: _Call | None = None):
     """``urlopen`` for the AI providers: redirects refused; with *public_only* (an
-    endpoint a caller named) the connection must be to a public address."""
-    handlers: list = [_NoRedirects()]
+    endpoint a caller named) the connection must be to a public address. The
+    sockets are handed to *call*, which ends them at its deadline."""
+    if call is None:
+        call = _Call(timeout, public_only)
+    handlers: list = [_NoRedirects(), _CallHTTPHandler(call), _CallHTTPSHandler(call)]
     if public_only:
         # straight to the endpoint: through a proxy the address checked would be the
         # proxy's, and the proxy would resolve the name on its own
-        handlers += [urllib_request.ProxyHandler({}), _PublicHTTPHandler(), _PublicHTTPSHandler()]
+        handlers.append(urllib_request.ProxyHandler({}))
     return urllib_request.build_opener(*handlers).open(req, timeout=timeout)
+
+
+def _post_json(req, timeout: int, label: str, public_only: bool = False) -> dict:
+    """Send *req* to an AI endpoint and return its JSON answer.
+
+    The one place that reads a reply: at most ``MAX_REPLY_BYTES`` of it, and
+    the whole call within ``TOTAL_DEADLINE_FACTOR`` times *timeout*. Whatever
+    goes wrong becomes an :class:`AIProviderError` whose text is made here: the
+    text of an exception of the HTTP library can quote the address or a
+    header of the request, and so the API key.
+    """
+    call = _Call(timeout, public_only)
+
+    def _too_long() -> AIProviderError:
+        return AIProviderError(
+            f"{label} did not finish within {int(call.deadline)} seconds (the whole call, "
+            f"{TOTAL_DEADLINE_FACTOR} times the configured timeout) and was stopped. "
+            "Use a faster model, or lower Max Tokens")
+
+    try:
+        with call:
+            try:
+                with _open(req, timeout, public_only, call) as resp:
+                    raw = resp.read(MAX_REPLY_BYTES + 1)
+            except HTTPError as exc:
+                try:
+                    body = exc.read(_ERROR_BODY_BYTES).decode("utf-8", errors="replace")
+                except Exception:  # noqa: BLE001 - the status is the answer, with or without its text
+                    body = ""
+                logger.warning("AI provider returned %s: %s", exc.code, log_safe(body), extra={"not_sent": (1,)})
+                raise _http_error(label, exc.code) from exc
+    except AIProviderError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        if call.expired:
+            raise _too_long() from None
+        if isinstance(exc, TimeoutError):
+            # no byte within the configured timeout: generate_template says what to change
+            raise TimeoutError("the AI endpoint did not answer in time") from None
+        if isinstance(exc, URLError):
+            if public_only:      # a caller's endpoint: a closed port and a private address answer alike
+                raise AIProviderError("the AI endpoint is not reachable at a public address") from None
+            # the reason of a failed connection is the system's own text (refused, no route, unknown name)
+            raise AIProviderError(f"{label} API unreachable: {log_safe(exc.reason)}") from None
+        logger.warning("AI provider call failed: %s", exc.__class__.__name__)
+        raise AIProviderError(
+            f"{label} API call failed ({exc.__class__.__name__}). Check the model name and the API key "
+            "in Settings - AI Template Generation") from None
+    if call.expired:
+        # the connection was closed under a reply without a length: what had
+        # come by then reads as a complete one
+        raise _too_long()
+    if len(raw) > MAX_REPLY_BYTES:
+        raise AIProviderError(
+            f"{label} API sent a reply larger than {MAX_REPLY_BYTES // (1024 * 1024)} MiB; it was not read")
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise AIProviderError(f"{label} API sent a reply that is not a JSON object")
+    return data
 
 
 def _checked_override_base(url: str, configured: str = "") -> str:
@@ -594,18 +745,39 @@ def _checked_override_base(url: str, configured: str = "") -> str:
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise AIDisabledError("api_base must be an http(s) URL")
+    # One answer for a name that does not resolve and for one that resolves to
+    # an address inside this network: two answers told a caller which names
+    # the server's resolver knows.
+    refusal = AIDisabledError(
+        "api_base must name a host with a public address. A host that cannot be resolved, or one in a "
+        "private, loopback or link-local network, is not called; set such an endpoint as "
+        "[admin.ai].api_base in config.toml instead")
     try:
         addresses = {info[4][0] for info in socket.getaddrinfo(parts.hostname, parts.port or 443, proto=socket.IPPROTO_TCP)}
-    except OSError as exc:
-        raise AIDisabledError(f"api_base host cannot be resolved: {parts.hostname}") from exc
+    except (OSError, UnicodeError):
+        raise refusal from None
     for address in addresses:
-        ip = ipaddress.ip_address(address.split("%")[0])
+        try:
+            ip = ipaddress.ip_address(address.split("%")[0])
+        except ValueError:
+            raise refusal from None
         if not ip.is_global:
-            raise AIDisabledError(
-                "api_base points into a private, loopback or link-local network; "
-                "set such an endpoint as [admin.ai].api_base in config.toml instead"
-            )
+            raise refusal
     return url
+
+
+def _is_local_url(url: str) -> bool:
+    """Whether *url* names this machine or an address that is not public (no lookup is made)."""
+    import ipaddress
+    host = (urlparse(url).hostname or "").lower() if url else ""
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return not ipaddress.ip_address(host).is_global
+    except ValueError:
+        return False
 
 
 def _resolve_env(value: str | None) -> str:
@@ -685,20 +857,46 @@ def get_provider(
         provider_name = override_provider
         api_key = override_api_key
         model_cfg = override_model
+        configured_provider = (getattr(ai_cfg, "provider", "") or "").lower()
+        if configured_provider != provider_name:
+            # [admin.ai].api_base is the address of the provider configured
+            # there. A caller who chose another provider gets that provider's
+            # own address: their key was sent to the configured host, which is
+            # another vendor or an endpoint inside the network.
+            api_base_cfg = ""
         if override_api_base:
             api_base_cfg = _checked_override_base(override_api_base, configured_base)
             public_only = api_base_cfg.rstrip("/") != configured_base.rstrip("/")
+        elif not api_base_cfg and _is_local_url(PROVIDER_DEFAULTS[provider_name][0]):
+            # A provider whose default address is on this machine (Ollama): the
+            # rule above, that a caller cannot make the server call an address
+            # inside its network, holds for the default as well. It is used when
+            # an administrator set that provider up and left it switched on.
+            if (ai_cfg is None or getattr(ai_cfg, "enabled", True) is False
+                    or configured_provider != provider_name):
+                raise AIDisabledError(
+                    f"The provider '{provider_name}' runs at a local address by default, and this server is "
+                    "not set up to use it. Enter the public API Base of your endpoint, or ask an "
+                    f"administrator to set [admin.ai] provider = \"{provider_name}\" in config.toml")
     else:
         # Fall back to server-side [admin.ai] config.
         if ai_cfg is None:
             raise AIDisabledError("[admin.ai] section is missing from config.toml")
+        if getattr(ai_cfg, "enabled", True) is False:
+            # the switch an administrator set: it used to hide the button only,
+            # and a request sent by hand still spent the server's key
+            raise AIDisabledError(
+                "AI template generation with the server's own key is switched off ([admin.ai] enabled = false). "
+                "Use your own provider and key, or ask an administrator to switch it on")
         provider_name = (getattr(ai_cfg, "provider", "") or "").lower()
         if provider_name not in SUPPORTED_PROVIDERS:
             raise AIDisabledError(
                 f"Unsupported [admin.ai].provider: '{provider_name}'. "
                 f"Use one of {sorted(SUPPORTED_PROVIDERS)}."
             )
-        api_key = _resolve_env(getattr(ai_cfg, "api_key", ""))
+        # stripped: a key from a file or a variable often ends with a line
+        # break, and a header with one is refused with the key in the error
+        api_key = _resolve_env(getattr(ai_cfg, "api_key", "")).strip()
         if not api_key and provider_name not in PROVIDERS_KEY_OPTIONAL:
             raise AIDisabledError(
                 "[admin.ai].api_key is not set (or env var is empty)"
@@ -708,8 +906,8 @@ def get_provider(
     default_base, default_model = PROVIDER_DEFAULTS.get(provider_name, ("", ""))
     model = model_cfg or default_model
     base_url = api_base_cfg or default_base
-    max_tokens = int(getattr(ai_cfg, "max_tokens", 0) or 8000)
-    timeout = int(getattr(ai_cfg, "timeout", 0) or 180)
+    max_tokens = int(getattr(ai_cfg, "max_tokens", 0) or DEFAULT_MAX_TOKENS)
+    timeout = int(getattr(ai_cfg, "timeout", 0) or DEFAULT_TIMEOUT)
 
     if provider_name == "anthropic":
         return AnthropicProvider(api_key=api_key, model=model, max_tokens=max_tokens, timeout=timeout)
@@ -809,39 +1007,40 @@ def validate_template(html: str) -> None:
     Raises AITemplateValidationError if the template is malformed or
     tries to access disallowed attributes. A successful render here
     guarantees the runtime report generator can at least start.
+
+    The render runs in a process of its own with a deadline and limits
+    (admin/template_render.py): the text is an operator's or an AI
+    endpoint's, and a loop without end must not run in the server.
     """
-    import jinja2  # lazy - reporting extra may not be installed on bare minimum installs
-    import jinja2.sandbox
+    from zabbix_mcp.admin.template_render import TemplateRenderError, render_bounded
 
     # FileSystemLoader lets the generated template `{% extends "base.html" %}`
     # (which is what we instruct the LLM to do).
     here = Path(__file__).resolve().parent.parent
     templates_dir = here / "reporting" / "templates"
-    env = jinja2.sandbox.SandboxedEnvironment(
-        loader=jinja2.FileSystemLoader(str(templates_dir)),
-        autoescape=True,
-    )
     try:
-        tmpl = env.from_string(html)
-        tmpl.render(**_sample_context())
-    except jinja2.TemplateSyntaxError as exc:
-        raise AITemplateValidationError(
-            f"Generated template has a syntax error at line {exc.lineno}: {exc.message}"
-        ) from exc
-    except jinja2.UndefinedError as exc:
-        raise AITemplateValidationError(
-            f"Generated template references an unknown variable: {exc}. "
-            "Only the documented variables are available."
-        ) from exc
-    except jinja2.exceptions.SecurityError as exc:
-        raise AITemplateValidationError(
-            f"Generated template tried a sandboxed operation: {exc}"
-        ) from exc
-    except Exception as exc:
-        # Catch weasyprint / runtime quirks so the UI sees a clear msg.
-        raise AITemplateValidationError(
-            f"Generated template failed to render: {exc.__class__.__name__}: {exc}"
-        ) from exc
+        render_bounded(html, _sample_context(), templates_dir, want_output=False)
+    except TemplateRenderError as exc:
+        if exc.kind == "syntax":
+            raise AITemplateValidationError(
+                f"Generated template has a syntax error at line {exc.lineno}: {exc.message}"
+            ) from exc
+        if exc.kind == "undefined":
+            raise AITemplateValidationError(
+                f"Generated template references an unknown variable: {exc.message}. "
+                "Only the documented variables are available."
+            ) from exc
+        if exc.kind == "security":
+            raise AITemplateValidationError(
+                f"Generated template tried a sandboxed operation: {exc.message}"
+            ) from exc
+        if exc.kind == "other":
+            # Catch weasyprint / runtime quirks so the UI sees a clear msg.
+            raise AITemplateValidationError(
+                f"Generated template failed to render: {exc.error_type}: {exc.message}"
+            ) from exc
+        # one of the bounds: too large, too slow, too much memory, or no free slot
+        raise AITemplateValidationError(exc.message) from exc
 
 
 @dataclass(frozen=True)
@@ -893,7 +1092,23 @@ def generate_template(
     system, user = build_prompt(user_request)
 
     t0 = time.monotonic()
-    raw = provider.generate(system, user)
+    try:
+        raw = provider.generate(system, user)
+    except TimeoutError as exc:
+        # the answer began and did not end in time: not a URLError, so no provider reports it
+        raise AIProviderError(
+            f"The AI provider did not finish within {getattr(provider, 'timeout', DEFAULT_TIMEOUT)} seconds. Raise "
+            "Timeout in Settings - AI Template Generation, lower Max Tokens, or use a faster model") from exc
+    except (AIProviderError, AIDisabledError, AITemplateValidationError):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        # An address or a header the HTTP library refuses is quoted in its
+        # error, and the header is the API key: neither the caller nor the
+        # log gets that text.
+        logger.warning("AI provider call failed before it was sent: %s", exc.__class__.__name__)
+        raise AIProviderError(
+            f"The request to the AI provider could not be made ({exc.__class__.__name__}). Check the model "
+            "name, the API key and the API Base in Settings - AI Template Generation") from None
     elapsed_ms = int((time.monotonic() - t0) * 1000)
 
     html = _strip_markdown_fences(raw)

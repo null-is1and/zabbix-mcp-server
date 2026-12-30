@@ -110,6 +110,14 @@ report_generate(
 
 `download_url` is there when the server knows its public address (`[server].public_url`); without it the answer carries `download_url_unavailable` with the reason, and the `report_uri` resource still holds the file. Links expire after `[reporting].link_ttl`. With `as_link: false` the answer has `"report": "data:application/pdf;base64,..."` instead - when the encoded PDF fits under `response_max_chars`, otherwise it is a link again. `save_to_file` and `email_to` answer with `saved_to` / `emailed_to` and no PDF.
 
+<a id="links-over-a-restart"></a>
+**Links over a restart** (since v1.51.2, `[reporting] links_over_restart`, on by default). A report behind a link is a file in `state/reports` of the data directory, so `download_url` and `report_uri` still work after a restart, an upgrade or a recreated container (in Docker: with the `state` volume of `docker-compose.yml`), until the lifetime the link was given ends. That lifetime is counted on the clock, the time the server was down included.
+
+- The file is named by a SHA-256 digest of the report id, not by the id: a listing of the directory is not a list of working links. The directory is `0700` and each file `0600`, for the service account only. The file holds the report itself, as readable as a report saved with `save_to_file`.
+- `link_ttl`, `link_max_reports`, the share of one caller and the size limit of a report apply as before. Expired files are deleted when the server starts and whenever the store is used; at a start, reports over `link_max_reports` are deleted oldest first.
+- A file that is damaged or was not written by the server is removed with one warning in the log; its link answers as an expired one. A directory that cannot be written does not stop reports: they are held in memory, with a warning, and are lost at the next restart.
+- `links_over_restart = false` holds reports in memory only, as before v1.51.2: a restart ends every link and the files of an earlier run are deleted. The switch is also in **Settings -> Report Delivery** and applies at a reload.
+
 **Authorization:** the call requires the same scope as `host_get` (the underlying API calls fetch hosts, items, events, and trends; a token without monitoring read access cannot generate reports).
 
 ---
@@ -314,6 +322,7 @@ After the update, verify your templates show up in the admin portal and that `re
 - The `period` argument is limited to a single suffix (`"30d"`, `"7d"`, `"24h"`); explicit `period_from` / `period_to` cannot be passed from the LLM.
 - The `backup` fetcher uses heuristic key/trigger matching - works for common backup tools but may need a `backup_item_key` override for unusual setups (currently only settable from a Python call, not the MCP tool).
 - The visual editor (GrapesJS) covers a fixed set of blocks; complex layouts still require switching to the HTML tab.
+- One report covers at most 20000 hosts and a period of 3660 days; reading its data may take an hour, its HTML may come to 128 MiB and its PDF to 128 MiB. A report holds at most 200000 table rows (a network report has one for every interface). Every report is rendered in a process of its own that is ended after 30 minutes and has a ceiling on its memory; where that process cannot be started, a built-in template is rendered by the server itself and a custom template is refused. 16 reports are generated at the same time, 8 of one caller (one more waits up to 5 minutes for a place, without holding a worker thread), counted from the reading of the data to the PDF. A report past one of these bounds is refused with a message that names the bound.
 - Internationalization is limited - templates are English-only and the date format is fixed (`YYYY-MM-DD HH:MM`, in the resolved time zone).
 
 **Planned improvements:**
