@@ -143,7 +143,7 @@ sudo ./deploy/install.sh [COMMAND] [OPTIONS]
 | `/etc/zabbix-mcp/assets/` | Uploaded logos |
 | `/etc/zabbix-mcp/tls/` | TLS certificates and keys |
 | `/etc/zabbix-mcp/templates/` | Custom report templates |
-| `/etc/zabbix-mcp/state/` | Update-check cache (`version-cache.json`), created on first use |
+| `/etc/zabbix-mcp/state/` | Update-check cache (`version-cache.json`), stored charts (`charts/`), reports behind a link (`reports/`), background tasks (`tasks/`), the digests of OAuth refresh tokens (`oauth-refresh-tokens.jsonl`) and of portal sessions (`portal-sessions/`), and the last use of each MCP token (`token-activity.json`), each created on first use; the directory itself is created by the installer, owned by the service account (mode 0750). See [What a restart keeps](README.md#what-a-restart-keeps-and-what-it-resets) |
 | `/etc/logrotate.d/zabbix-mcp` | Logrotate config (`/etc/logrotate.d/zabbix-mcp-server` before v1.42; moved by the next install or update, because that path belongs to the Zabbix 8.0 package of the same name) |
 
 ### Data directory
@@ -201,7 +201,11 @@ ADMIN_PORT=9090        # Admin portal port published by Docker (default: 9090); 
 MCP_AUTH_TOKEN=...     # Bearer token for authentication (optional but recommended)
 ```
 
-> **Security:** Docker deployments are often exposed to the network. Set `MCP_AUTH_TOKEN` in `.env` and uncomment `auth_token = "${MCP_AUTH_TOKEN}"` in `config.toml` to require authentication.
+> **Security:** Docker deployments are often exposed to the network. Set `MCP_AUTH_TOKEN` in `.env` and uncomment `auth_token = "${MCP_AUTH_TOKEN}"` in `config.toml` to require authentication (or create tokens in the admin portal, MCP Tokens).
+>
+> The two belong together. With the `auth_token` line uncommented, `MCP_AUTH_TOKEN` missing or empty in `.env`, and no other authentication (no token in `[tokens.*]`, OAuth off), the container does not start (`Configuration error: '[server].auth_token' is set but empty`): through v1.51 it started without authentication and said so only in the log. Give the variable a value, or comment the line out again. Once the server has tokens of its own (it stores the first `auth_token` as `[tokens.legacy]`), an empty variable only gets a warning.
+>
+> Without any token the endpoint is open to whatever reaches the published port; with the default `MCP_HOST=127.0.0.1` that is every account and program on the Docker host. Inside the container the server listens on `0.0.0.0`, so it cannot tell by the address that a request is local. A web page open in a browser on the Docker host is still kept out: while no client authentication is configured, a request that a browser sends (it carries `Origin` or `Sec-Fetch-Site`) is refused unless its `Host` is `localhost`, an IP address or the name in `public_url`. That closes DNS rebinding, where a page gives its own name the address 127.0.0.1. MCP clients are not browsers and are not affected; a browser-based client that reaches the server under a DNS name needs `public_url` set to that name, or a token.
 
 ### Step 3: Start
 
@@ -260,7 +264,7 @@ For advanced users who want full control:
 # Create venv
 python3 -m venv /opt/zabbix-mcp/venv
 
-# Install from PyPI (since v1.48; "zabbix-mcp-server[reporting]" adds PDF reports)
+# Install from PyPI (since v1.48; "zabbix-mcp-server[reporting]" adds PDF reports, "[otel]" the OpenTelemetry export)
 /opt/zabbix-mcp/venv/bin/pip install zabbix-mcp-server
 # ... or from a checkout of the repository
 /opt/zabbix-mcp/venv/bin/pip install /path/to/zabbix-mcp-server
@@ -323,7 +327,7 @@ List the proxy in `config.toml`, also when it runs on the same host: `trusted_pr
 sudo ./deploy/install.sh request-tls --hostname mcp.example.com --email you@example.com
 ```
 
-Runs certbot, symlinks the cert into `/etc/zabbix-mcp/tls/`, writes `tls_cert_file` + `tls_key_file` into `config.toml`, installs a deploy hook that reloads the service after each renewal, and enables auto-renewal. Re-run any time you rotate hostnames. Works with OAuth, bearer tokens, or no auth - it is general HTTPS, not OAuth-specific.
+Runs certbot, symlinks the cert into `/etc/zabbix-mcp/tls/`, writes `tls_cert_file` + `tls_key_file` into `config.toml`, installs a deploy hook that reloads the service after each renewal of this certificate (it does not touch other certificates of the host), and enables auto-renewal. Re-run any time you rotate hostnames. Works with OAuth, bearer tokens, or no auth - it is general HTTPS, not OAuth-specific.
 
 See the [TLS / HTTPS section](README.md#tls--https) in README for details.
 
@@ -427,6 +431,16 @@ The Zabbix servers are checked in the background every `health_check_interval` s
 ### Usage statistics
 
 The admin portal's **Usage** page shows requests per MCP token and tool (how many, how many failed, how long, a trend, CSV export). The counts are kept in `/var/log/zabbix-mcp/usage/` for 30 days (`usage_retention_days`); `usage_stats = false` switches the counting off. No token value and no request content is stored. See [Usage statistics](README.md#usage-statistics).
+
+### Metrics and OpenTelemetry
+
+Off by default. `GET /metrics` on the MCP port (Prometheus text format) answers an MCP token with `allow_metrics = true`; `[telemetry]` sends traces, metrics and logs to an OpenTelemetry collector over HTTP or gRPC. The packages the export needs are part of the Docker image. On a native install add them to the server's environment, then restart:
+
+```bash
+sudo /opt/zabbix-mcp/venv/bin/pip install "zabbix-mcp-server[otel]"
+```
+
+See [docs/TELEMETRY.md](docs/TELEMETRY.md).
 
 ### Changing the configuration
 

@@ -50,6 +50,7 @@ Zabbix 5.0 and 5.2 have no API tokens (introduced in 5.4) and are out of upstrea
 
 - Session-based authentication with scrypt password hashing (N=131072, r=8, p=1 for a password set in the portal; N=16384 for one set by the installer)
 - Session cookies: `HttpOnly`, `SameSite=Strict`, `Secure` (on HTTPS) - prevents XSS and CSRF
+- Portal sessions are kept over a restart (v1.51.2, `[admin] sessions_over_restart`) in `state/portal-sessions/sessions.json`, mode 0600: the session cookie as a SHA-256 digest only, with the user, role, password fingerprint and expiry. A session from the file is checked against its user in `config.toml` when the cookie is first presented, and the 8 hours keep counting while the server is down
 - Login rate limiting: 5 failed attempts per IP inside a rolling 5-minute window; further attempts are refused until the oldest one leaves the window
 - POST rate limiting: 30 requests per minute per client address (the TCP peer, or the address forwarded by a proxy; see Network Security for which proxy is believed)
 - Password policy: minimum 10 characters, at least one uppercase letter and one digit
@@ -64,7 +65,7 @@ Zabbix 5.0 and 5.2 have no API tokens (introduced in 5.4) and are out of upstrea
 - Authorization Code grant + PKCE S256 (mandatory; non-PKCE clients refused at startup)
 - RFC 8707 audience binding: every issued access token's `aud` is bound to `[server].public_url`; tokens issued for one MCP deployment cannot be replayed against another
 - Dynamic client registration (RFC 7591) - off via `[oauth].dynamic_registration_enabled = false` if you do not want untrusted callers registering clients
-- Login rate limit on `/oauth/login`: 5 failed attempts per client address per 5-minute rolling window (the same limits as the admin portal `/login`)
+- Login rate limit on `/oauth/login`: 5 failed attempts per client address per 5-minute rolling window, counted together with the admin portal `/login`, and 500 per account from all addresses (`[limits].login_failures_per_account`)
 - Login uses the existing `[admin.users.*]` table (scrypt-hashed) - no second identity store
 - Authorization codes are one-shot, 10-minute TTL, in-memory
 - Refresh tokens rotated on each use (OAuth 2.1 §4.3.1)
@@ -134,7 +135,7 @@ With `allowed_origins` alone on a server other machines reach, only the `Origin`
 
 `report_generate` can hand a finished PDF to a resource link, the filesystem, or a mailbox instead of returning it inline. All three are reachable from an AI client, so all three are fenced by the operator.
 
-**Resource links** (`zabbix://reports/<id>`) hold the PDF in memory between the tool call and `resources/read`. The id is a random 122-bit token (uuid4 hex), not a filename or a sequence number, so links cannot be guessed or enumerated. Reads go through the same authenticated MCP endpoint as every other request - a link is not a public URL. The store is bounded by `[reporting].link_ttl` (default 1 h, max 24 h) and `[reporting].link_max_reports` (default 20, oldest evicted first), so a client cannot pin memory by generating reports it never fetches.
+**Resource links** (`zabbix://reports/<id>`) hold the PDF between the tool call and `resources/read`: as a file in `state/reports` of the data directory (v1.51.2+, `[reporting].links_over_restart`, so a link outlives a restart), or in memory when that is switched off or the directory cannot be written. The directory is `0700` and a file `0600`, named by the SHA-256 digest of the report id and never by the id, so a listing of the directory is not a list of working links; the file holds the report itself. A file is deleted when its link expires or makes room for another, and what is read back is checked (name, size, times, a lifetime of at most 24 h) before it is served. The id is a random 122-bit token (uuid4 hex), not a filename or a sequence number, so links cannot be guessed or enumerated. Reads go through the same authenticated MCP endpoint as every other request - a link is not a public URL. The store is bounded by `[reporting].link_ttl` (default 1 h, max 24 h) and `[reporting].link_max_reports` (default 20, oldest evicted first), so a client cannot pin memory or disk by generating reports it never fetches.
 
 **Download URLs** (`GET /reports/<id>.pdf`, v1.36+, on by default) publish the same report at an ordinary URL so a person can open it in a browser. This is a **capability URL**: the same random 122-bit id (uuid4) is the only credential, and the route is deliberately unauthenticated because an AI client hands the link to a human who has no bearer token. That trade is bounded by the link lifetime (`link_ttl`), the store cap, and the fact that one id yields exactly one report. Responses carry `Content-Disposition: attachment`, `Cache-Control: no-store, private`, `Referrer-Policy: no-referrer` (so the id does not leak through a `Referer` header) and `X-Content-Type-Options: nosniff`. Set `[reporting].download_urls = false` to serve the MCP resource link only.
 
@@ -160,6 +161,18 @@ The route is served outside the MCP endpoint's `TransportSecuritySettings`, so i
 - **The portal page is for administrators only.** It shows every stored chart of every Zabbix server with its link. Storing a chart, and keeping, expiring or deleting one in the portal, are rows in the audit log, with the first 8 of the 32 characters of the id to tell charts apart; the whole id, which is the credential, is never written to the audit log or the server log.
 - **Switching `links` off closes every link at once** (404), without a restart.
 
+### Metrics and Telemetry (v1.51+)
+
+Both are off until switched on. See [docs/TELEMETRY.md](docs/TELEMETRY.md) for every series and attribute.
+
+- **`GET /metrics` needs a token with `allow_metrics`.** The answer names every MCP token and OAuth client with its call counts, so another token gets 403 and a request without one 401, also on a server without authentication. Only an admin of the portal can give a token that right, and only an admin can edit, revoke or regenerate a token that has it (since v1.51.1; in v1.51 an operator could when the token's scopes were within the operator's).
+- **What is never in `/metrics` or in an export:** tool arguments, answers, token values, addresses, paths, lists of hosts or recipients, headers, keys and passwords. The settings series carry switches, numeric limits and seven fixed choices only.
+- **Exported log records** carry the server's own messages. The text of an exception raised by another library is left out (its type and stack are sent), because such a text can quote a request. The record of a refused request follows the `telemetry_logs` switch of the token it belongs to.
+- **Leaving a token or an OAuth client out of the export** is for an admin of the portal only; an operator sees the switches greyed out, and a copy of a token made by an operator starts with every signal included (since v1.51.1).
+- **`protocol = "grpc+tls"` stays encrypted** whatever `OTEL_EXPORTER_OTLP_INSECURE` says. With `"https"` and `"grpc+tls"` the collector's certificate is checked, against `certificate_file` when one is set.
+- **The collector receives who called which tool and when.** Send it to a collector you trust as much as the audit log.
+- **An admin of the portal can read the environment of the server process.** A value with `${ENV_VAR}` (a telemetry header, a Zabbix API token, the SMTP password) is resolved by the server and sent to the address the same admin sets. This is how secrets are kept out of `config.toml`, and it means the portal admin role is as trusted as a shell account of the service user: keep secrets of other applications out of the environment of `zabbix-mcp-server`. Operators and viewers cannot change these settings.
+
 ### Audit Logging
 
 - All admin portal and OAuth actions logged to `/var/log/zabbix-mcp/audit.log` (JSON lines)
@@ -174,14 +187,15 @@ Fixes, security fixes included, are released as a new version; older versions ar
 
 | Version | Supported |
 |---|---|
-| 1.50 (latest) | Yes |
-| 1.30 - 1.49 | Upgrade to the latest version |
+| 1.51.2 (latest) | Yes |
+| 1.30 - 1.51.1 | Upgrade to the latest version |
 | < 1.30 | No |
 
 Releases that fixed a privately reported vulnerability (other releases carry smaller hardening too, see the Security sections of the changelog):
 
 | Fixed in | Who should upgrade from an older version |
 |---|---|
+| 1.51.1 | Every installation with the admin portal or with OAuth enabled; installations with operator accounts first |
 | 1.42.2 | Installations with operator accounts in the admin portal, OAuth, `[admin.ai]` with a server key, or tokens limited to reading |
 | 1.37.3 | Installations with `[oauth] enabled = true` |
 

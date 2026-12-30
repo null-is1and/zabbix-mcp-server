@@ -3,7 +3,7 @@ name: Track upstream — initMAX/zabbix-mcp-server
 # This repo is a fork of initMAX/zabbix-mcp-server with local additions (CI,
 # Dockerfile, GHCR publish). It cannot fast-forward, so this job opens a PR that
 # merges the latest upstream main into our main when upstream is ahead. Merging
-# the PR is a push to main, which triggers publish.yml to rebuild + push the image.
+# the PR is a push to main, which triggers publish-fork.yml to rebuild + push the image.
 on:
   schedule:
     - cron: "0 6 * * 1" # Mondays 06:00 UTC
@@ -63,7 +63,7 @@ jobs:
           TITLE="chore: sync ${{ steps.check.outputs.behind }} commit(s) from upstream initMAX/zabbix-mcp-server"
           BODY="Automated upstream sync. Merges \`initMAX/zabbix-mcp-server:main\` into our fork (behind by ${{ steps.check.outputs.behind }} commit(s)). This PR is refreshed in place by each weekly run until it is merged.
 
-          **Before merge:** check that the Tests workflow passed on this PR and that the tool surface the proxy depends on is intact. Merging triggers publish.yml to rebuild and push the image, and DIUN then redeploys the Zabbix MCP sidecars."
+          **Before merge:** check that the Tests workflow passed on this PR and that the tool surface the proxy depends on is intact. Merging triggers publish-fork.yml to rebuild and push the image, and DIUN then redeploys the Zabbix MCP sidecars."
 
           # --repo is required: this repo is a fork, and gh otherwise resolves the
           # base repo to the parent (initMAX).

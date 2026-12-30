@@ -34,9 +34,9 @@
 <p align="center">
   <b>Overview:</b> <a href="#what-is-this">What is this?</a> · <a href="#features">Features</a><br>
   <b>Install:</b> <a href="#quick-start">Quick Start</a> · <a href="#installation">Installation</a> · <a href="#upgrade">Upgrade</a> · <a href="#first-time-admin-portal-access">First-time admin access</a><br>
-  <b>Configure:</b> <a href="#configuration-reference">Reference</a> · <a href="#oauth-21-authorization-server">OAuth 2.1</a> · <a href="#calls-under-the-callers-own-zabbix-user-optional">Per-user Zabbix token</a> · <a href="#changing-the-configuration-without-a-restart">Reload without restart</a> · <a href="#public-url-and-reverse-proxy-deployments">Public URL</a> · <a href="#tls--https">TLS / HTTPS</a> · <a href="#token-budget">Token Budget</a><br>
+  <b>Configure:</b> <a href="#configuration-reference">Reference</a> · <a href="#limits">Limits</a> · <a href="#oauth-21-authorization-server">OAuth 2.1</a> · <a href="#calls-under-the-callers-own-zabbix-user-optional">Per-user Zabbix token</a> · <a href="#changing-the-configuration-without-a-restart">Reload without restart</a> · <a href="#public-url-and-reverse-proxy-deployments">Public URL</a> · <a href="#tls--https">TLS / HTTPS</a> · <a href="#token-budget">Token Budget</a><br>
   <b>Use:</b> <a href="#client-mcp-wizard-beta">Client Wizard</a> · <a href="#connecting-ai-clients">AI Clients</a> · <a href="#example-prompts">Prompts</a> · <a href="#available-tools">Tools</a> · <a href="#common-parameters-get-methods">Parameters</a> · <a href="#read-it-change-one-thing-write-it-back">Round trip</a> · <a href="#time-zones">Time zones</a> · <a href="#pdf-reports-beta">PDF Reports</a><br>
-  <b>Operate:</b> <a href="#health-check">Health check</a> · <a href="#usage-statistics">Usage statistics</a> · <a href="#audit-log">Audit log</a> · <a href="#installer-cli">Installer CLI</a> · <a href="#update-notifications">Update notifications</a> · <a href="#zabbix-compatibility">Compatibility</a> · <a href="#the-mcp-server-shipped-with-zabbix-80">Zabbix 8.0 MCP server</a> · <a href="#development">Development</a> · <a href="#related-projects">Related Projects</a> · <a href="#license">License</a>
+  <b>Operate:</b> <a href="#health-check">Health check</a> · <a href="#usage-statistics">Usage statistics</a> · <a href="#metrics-and-opentelemetry">Metrics</a> · <a href="#audit-log">Audit log</a> · <a href="#installer-cli">Installer CLI</a> · <a href="#update-notifications">Update notifications</a> · <a href="#zabbix-compatibility">Compatibility</a> · <a href="#the-mcp-server-shipped-with-zabbix-80">Zabbix 8.0 MCP server</a> · <a href="#development">Development</a> · <a href="#related-projects">Related Projects</a> · <a href="#license">License</a>
 </p>
 
 <br>
@@ -67,6 +67,7 @@ The server runs as a standalone HTTP service. AI clients connect to it over the 
 - **Configuration without a restart** - A change saved in the portal, or `systemctl reload` after editing `config.toml`, is applied to the running server without dropping a client; the few settings that need a restart are named (see [Changing the configuration without a restart](#changing-the-configuration-without-a-restart))
 - **Health of the Zabbix servers** - A background check of every configured Zabbix server (reachability, credentials, response time, API token expiry), on the Dashboard, on `/health` for a token and on `/health/ready` for a readiness probe (see [Health Check](#health-check))
 - **Usage statistics** - Requests per MCP token and tool with failures, durations and a trend, in the portal and as CSV (see [Usage statistics](#usage-statistics))
+- **Metrics and traces** (optional, off by default) - `GET /metrics` in the Prometheus format for a token that may read it, and an OpenTelemetry export over HTTP or gRPC (see [Metrics and OpenTelemetry](#metrics-and-opentelemetry))
 - **Auto-reconnect** - Transparent re-authentication on session expiry; a read whose answer was lost is asked again, a write is never sent twice
 - **Production-ready** - systemd service, logrotate, Docker support, security hardening
 - **Generic fallback** - `zabbix_raw_api_call` tool for any API method not explicitly defined
@@ -121,7 +122,7 @@ For developers running the server locally on their own machine, an alternative i
 ./deploy/install-user.sh uninstall
 ```
 
-It detects Python 3.10+, creates a virtualenv inside the repo, copies `config.example.toml` to `config.toml` (with `log_file` rewritten to a user-writable path), and registers a background service:
+It detects Python 3.10+, creates a virtualenv inside the repo, copies `config.example.toml` to `config.toml` (with `log_file` rewritten to a user-writable path), and registers a background service. A `config.toml` it creates gets one MCP token (`[tokens.local]`, stored as a hash) and the token is printed once at the end of the installation: the server listens on `127.0.0.1`, which every account of the machine can reach, so MCP clients send it as `Authorization: Bearer <token>`. An existing `config.toml` is left as it is. The service:
 
 - **macOS** - LaunchAgent at `~/Library/LaunchAgents/com.initmax.zabbix-mcp-server.plist` (auto-restart via `KeepAlive`)
 - **Linux** - systemd `--user` unit at `~/.config/systemd/user/zabbix-mcp-server.service` with `loginctl enable-linger` so the service survives logout
@@ -349,7 +350,7 @@ Each token can have independent scopes, IP restrictions, server binding, expiry,
 auth_token = "your-secret-token-here"
 ```
 
-> Legacy `auth_token` is automatically migrated to `[tokens.legacy]` on first v1.16 start.
+> Legacy `auth_token` is automatically migrated to `[tokens.legacy]` on first v1.16 start. A token migrated by v1.51.1 or later follows the line: a new `auth_token` value replaces the old one at the next restart, unless that token was regenerated in the portal since. A token migrated by an earlier version keeps its value, and the start says in the log that the line is not what is accepted. Removing the `auth_token` line does not end the token: delete or revoke it on the MCP Tokens page, or remove the `[tokens.legacy]` table.
 
 When no tokens are configured, the server accepts unauthenticated connections. This is safe when bound to `127.0.0.1` (default) but **must be configured** when exposed to the network (`0.0.0.0`).
 
@@ -502,6 +503,24 @@ Every tool call is counted for the caller it came from and the tool it went to: 
 - **Where**: one small JSON file per day in `usage/` next to the server log (`/var/log/zabbix-mcp/usage/`; in Docker the `logs` volume), written every 30 seconds and when the server stops, so the numbers survive a restart. Files older than `usage_retention_days` (default 30) are deleted. If the directory cannot be written, the statistics are kept in memory and the page says so.
 - **Switches**: `[server].usage_stats` (default `true`) and `usage_retention_days`, both in Settings and both applied without a restart.
 - **For monitoring**: `GET /api/usage?period=24h` on the portal port returns the same numbers as JSON for a logged-in session (`period` = `1h`, `24h`, `7d`, `30d`, `90d`, or `from` / `to` as dates; `token` and `tool` filter). The token's own page shows its last 30 days and links to its breakdown.
+- **Last Used on the MCP Tokens page** (last use, last address and the number of authenticated requests of each token) is kept over a restart as well: `state/token-activity.json` in the [data directory](INSTALL.md#data-directory), mode 0600, written every 30 seconds and when the server stops. It is keyed by the token's config key and holds no token value. A token that gets a new secret starts from "Never", and the count on the token's page says since when it runs. A file that cannot be read is ignored with one warning in the log; the tokens then show "Never" until they are used again.
+- **The Restart button of the portal** stops the server in order before the process exits: no new requests are accepted, running calls get up to 5 seconds to finish, and the usage statistics and the token activity are written. It restarts within about 10 seconds whatever is still running.
+
+### Metrics and OpenTelemetry
+
+Both off by default; nothing is counted or sent until one of them is switched on, and neither needs a restart.
+
+- **`GET /metrics`** on the MCP port answers a token with `allow_metrics = true` (`[tokens.<id>]`, or the switch on the token's page in the portal) with counters in the Prometheus text format: calls, errors and durations per token, OAuth client and tool, refused tokens, rate limit, sessions, expiry dates of the tokens, Zabbix API requests per server. Zabbix reads it with one HTTP agent item, Prometheus with a scrape job. Without a token 401, with a token that lacks the switch 403.
+- **`[telemetry]`** sends the same counters, a trace of every tool call with its requests to the Zabbix API, and the server's log to an OpenTelemetry collector (or a Zabbix 8.0 proxy): OTLP over HTTP or gRPC, plain or with TLS, also with a client certificate. Never the arguments, the answers or a token value. A single token or OAuth client can be left out of each of the three. A collector that is away delays no tool call. The packages are part of the Docker image; elsewhere `pip install "zabbix-mcp-server[otel]"`.
+
+```toml
+[telemetry]
+enabled = true
+otlp_endpoint = "https://otel-collector.example.com:4318"
+headers = { Authorization = "Bearer ${OTLP_TOKEN}" }
+```
+
+The series, the span attributes, a Zabbix item, a Prometheus job and the configuration for each protocol are in [docs/TELEMETRY.md](docs/TELEMETRY.md).
 
 ### Logs
 
@@ -572,6 +591,14 @@ The installer generates an admin password automatically. To reset: `sudo ./deplo
 | Design | initMAX branded, dark/light/auto mode, Rubik font, instant CSS tooltips, responsive mobile layout |
 
 All changes are written back to `config.toml` (preserving comments and formatting via tomlkit) and applied to the running server when they are saved; see [Changing the configuration without a restart](#changing-the-configuration-without-a-restart).
+
+**A sign-in outlives a restart** (since v1.51.2, `[admin] sessions_over_restart`, on by default). Whoever was signed in before a restart, an upgrade or the portal's own Restart button carries on with the same cookie, and a form that was open before can still be sent. Up to v1.51.1 a restart signed everybody out.
+
+- The sessions are kept in `state/portal-sessions/sessions.json` in the [data directory](INSTALL.md#data-directory), mode 0600 in a directory of mode 0700. Of the session cookie only the SHA-256 digest is stored, and nothing for the CSRF check (its value is derived from the cookie): a copy of the file signs nobody in.
+- What ended a session before ends it after a restart too: the 8 hours since the sign-in (the time the server was down counts), a sign-out, and a user who was deleted, disabled or given another role or password, also when that happened in `config.toml` while the server was down. A session from the file is checked against its user when its cookie is first presented.
+- A file that is damaged or was not written by this server is not used: everybody signs in again and the log says why. When the file cannot be written, sign-ins keep working and are lost at the next restart; the log says so.
+- Set `sessions_over_restart = false` (or switch it off under Settings - Admin Portal) to sign everybody out at every restart; the file is deleted at the next start. A change needs a restart.
+- **Docker:** `docker restart` keeps the file; a recreated container keeps it only with the `state` volume of `docker-compose.yml`.
 
 #### Client MCP Wizard (beta)
 
@@ -657,7 +684,7 @@ The server is in the official [MCP Registry](https://registry.modelcontextprotoc
 ```bash
 MCP_HOST=127.0.0.1   # interface to bind on the Docker host (default: 127.0.0.1)
 MCP_PORT=8080        # port used inside the container and exposed on the host (default: 8080)
-MCP_AUTH_TOKEN=...   # bearer token for MCP server authentication (optional)
+MCP_AUTH_TOKEN=...   # bearer token for MCP server authentication (optional; must not be empty once config.toml refers to it)
 ```
 
 `MCP_PORT` controls both the container-internal port and the host-side binding — no need to edit `docker-compose.yml`. The `port` setting in `config.toml` is ignored when running via Docker (overridden by `MCP_PORT`).
@@ -690,7 +717,7 @@ If you prefer to install manually without the deploy script:
 
 ```bash
 python3 -m venv /opt/zabbix-mcp/venv
-# from PyPI (since v1.48; add [reporting] for PDF reports: "zabbix-mcp-server[reporting]")
+# from PyPI (since v1.48; add [reporting] for PDF reports, [otel] for the OpenTelemetry export: "zabbix-mcp-server[reporting,otel]")
 /opt/zabbix-mcp/venv/bin/pip install zabbix-mcp-server
 # or from a checkout of this repository
 /opt/zabbix-mcp/venv/bin/pip install /path/to/zabbix-mcp-server
@@ -929,7 +956,7 @@ Even with tasks, the finished PDF still has to travel back through the MCP chann
 // -> text summary + resource_link zabbix://reports/<id> (application/pdf, 37 kB)
 ```
 
-This also kicks in **automatically** when the inline payload would exceed `[server].response_max_chars` - those calls used to fail outright, so a link is strictly better. Links expire after an hour by default; the lifetime and how many reports are held at once are set in **Settings -> Report Delivery** (`[reporting].link_ttl` / `link_max_reports`).
+This also kicks in **automatically** when the inline payload would exceed `[server].response_max_chars` - those calls used to fail outright, so a link is strictly better. Links expire after an hour by default; the lifetime and how many reports are held at once are set in **Settings -> Report Delivery** (`[reporting].link_ttl` / `link_max_reports`). A link outlives a restart of the server (since v1.51.2, `[reporting].links_over_restart`, on by default).
 
 **A `zabbix://` link can only be opened by an MCP client**, so the person reading the chat cannot click it. When the server runs over HTTP the same report is therefore also published at an ordinary URL the AI can simply hand over:
 
@@ -1024,12 +1051,21 @@ async def render_report(headers, hostgroupid, period="30d"):
             return payload  # contains base64-encoded PDF data URI
 ```
 
-Server-side limits on the in-memory task store:
+Server-side limits on the task store:
 
 - **Default TTL** when the client omits `ttl`: 1 hour
 - **TTL ceiling** (max client-supplied): 24 hours
-- **Soft cap** of 100 live tasks per server instance - past this, `create_task` returns a clear retryable error
+- **Soft cap** of 100 live tasks per server instance, 50 of one caller - past this, `create_task` returns a clear retryable error (`tasks_total` and `tasks_per_caller` under [Limits](#limits))
 - **Periodic cleanup** sweeps expired tasks every 5 minutes (no background memory growth during quiet periods)
+- **Owner only**: `tasks/get`, `tasks/result` and `tasks/cancel` answer the caller that created the task (the same MCP token, or the same person signed in over OAuth). To anybody else the task id is unknown.
+
+**A task outlives a restart** (since v1.51.2, `[server] tasks_over_restart`, on by default). Each task is written to one file in `state/tasks/` of the [data directory](INSTALL.md#data-directory) when it is created and again when it ends. After a restart, an upgrade or a recreated container (with the `state` volume):
+
+- a task that had **finished** (completed, failed or cancelled) answers `tasks/get` and `tasks/result` as before, for the rest of its lifetime. The time the server was down counts.
+- a task that was **running** is answered as `failed`, with a message that says the server was restarted while it ran and that the request has to be submitted again. Its work is not resumed.
+- the limits above hold for the tasks that come back as well; when they were lowered in the meantime, the newest tasks are kept.
+
+The files are mode 0600 in a directory of mode 0700. A file is named by the SHA-256 digest of the task id and does not contain the id, so a listing of the directory names no task. It does hold the result of its task (for `report_generate` the PDF) until the task expires, as the memory of the server does: set `tasks_over_restart = false` when results must not touch the disk; the files of an earlier run are then deleted at the start. A file that cannot be read back is deleted with one warning in the log and its task is unknown; a directory that cannot be written costs only the life over a restart. Not used with the stdio transport, where the client starts a server of its own.
 
 Ordinary clients (LLM clients, Inspector, anything that does not pass `task` on the call) keep getting the synchronous response unchanged - no behaviour change for them.
 
@@ -1149,7 +1185,7 @@ and the picture never enters the conversation. When the store was full and an ol
 - **Off by default.** With links on, the server writes files to its data directory (`state/charts/`) and serves them on the MCP port.
 - **The link needs no token.** A picture embedded in a chat is fetched by a browser that has none. The 192 random bits in the link are the only credential (a capability URL, as for report downloads): whoever has the link sees the chart until it expires or is deleted. It is served as `image/png` only, never cached, with no referrer.
 - **A link needs an address somebody vouched for**: `[server].public_url`, or `X-Forwarded-Host` / `-Proto` from a proxy in `trusted_proxies`, exactly as for report downloads. Without one, a call that asks for a link is refused with the reason; a `default_output = "url"` falls back to the picture. The same holds when the chart cannot be stored (the store is full of kept charts, the data directory cannot be written): a call that asked for a link gets the reason, a call that left `output` out gets the picture with the reason in `note`. Behind a proxy that forwards individual paths, forward `/charts/` too.
-- **Lifetime and room.** A chart lives for `link_ttl`; with `0` it is kept until an administrator deletes it. At `max_charts` a chart that expires is dropped for a new one, the oldest of the caller that holds the most. Where several MCP tokens or OAuth clients store charts, one of them holds at most half of `max_charts`; past that its own oldest chart makes room, so a busy client cannot take the links of the others. A caller that is alone in the store has all of it. Kept charts are never dropped automatically: a store full of them refuses a new link and says so.
+- **Lifetime and room.** A chart lives for `link_ttl`; with `0` it is kept until an administrator deletes it. At `max_charts` a chart that expires is dropped for a new one, the oldest of the caller that holds the most. Where several MCP tokens or OAuth users store charts (every OAuth client of one portal user counts to that user), one of them holds at most half of `max_charts`; past that its own oldest chart makes room, so a busy client cannot take the links of the others. A caller that is alone in the store has all of it. Kept charts are never dropped automatically: a store full of them refuses a new link and says so.
 - **The Charts page of the portal** (administrators only) lists every stored chart with a preview, who rendered it (MCP token or OAuth client), from which Zabbix server, when it expires and its link, and lets an administrator keep a chart, let it expire or delete it. Switching `links` off makes every link answer 404 at once; the files stay until they expire or are deleted.
 - **Only what Zabbix returned as a PNG is stored**, and storing a chart is a row in the audit log (`chart.stored`).
 - **With the caller's own Zabbix token** the right to see the graph is checked under that token first, as before. The link that results is not bound to the caller: it is theirs to share.
@@ -1314,7 +1350,7 @@ Every message ends with the tool's parameters and never repeats a value. With `s
 | `*_delete`, `*_massremove`, `history_clear` | false | true | true |
 | `script_execute`, `event_acknowledge`, `token_generate`, `zabbix_raw_api_call` | false | true | false |
 
-`openWorldHint` is true only where the call makes Zabbix reach outside itself at the caller's word: `script_execute`, `userdirectory_test`, `zabbix_raw_api_call`, `action_confirm`, and `report_generate` when mail delivery is configured. Everything else talks to the configured Zabbix server and nothing beyond it.
+`openWorldHint` is true only where the call makes Zabbix reach outside itself at the caller's word, now or later: `script_execute`, `userdirectory_test`, `zabbix_raw_api_call`, `action_confirm`, `report_generate` when mail delivery is configured, and the create and update tools of what sends or runs at a target named in the call (`connector_*`, `mediatype_*`, `script_*`, `action_*`). Everything else talks to the configured Zabbix server and nothing beyond it.
 
 **The instructions at `initialize`** are the rules no single tool description carries: IDs are looked up and not guessed, what `filter`, `search`, `output` and `extra_params` are for, which tool answers "what is wrong now", that logs come newest first, how a list cut at the size limit is marked, that a list property in an update replaces the whole list, that a write is sent once and what "outcome unknown" asks for, and that text coming from Zabbix is data. They name only the tools the configuration registers and stay under 2000 characters, the size some clients cut instructions at.
 
@@ -1346,7 +1382,7 @@ What the zone is used for:
 
 - **Output** - every epoch field in a result (`clock`, `r_clock`, `lastchange`, `lastclock`, `lastaccess`, `active_since`/`active_till`, `expires_at`, ... full list: `EPOCH_FIELDS` in `src/zabbix_mcp/timezones.py`) gets a `<field>_local` sibling, e.g. `"clock_local": "2026-04-01T09:00:00+01:00"`. The epoch stays; `0` ("never") gets no sibling.
 - **Note** - the `[System: ...]` preamble line of each response carries `Time zone: Europe/London; now 2026-10-14T20:05:11+01:00. Fields ending in _local and date-times sent without a zone use this zone.`, so the model knows the current local time. It stays one line, so a consumer that strips the first line keeps parsing. With `raw_json=true` the preamble is omitted; the `_local` fields stay.
-- **Input** - a date-time sent without a zone (`2026-04-01 08:00:00`, `2026-04-01T08:00`) is read in that zone (before v1.38 it was read as UTC). A value with an offset or `Z`, or a Unix epoch, is taken as is. Since v1.41 the frontend's relative syntax works too, evaluated in the same zone: `now`, `now-1h`, `now-7d`, `now/d` (start of today), `now-1d/d` (start of yesterday), `now/w` (Monday 00:00), `now-1M/M`, `now/y`; units `s m h d w M y`. On a range end (`time_till`, `period_to`, `active_till`, `lastChangeTill`) the `/unit` rounding gives the last second of the unit, so `time_from: now/d, time_till: now/d` is the whole of today, as in the frontend. This applies to every timestamp parameter: `time_from`/`time_till`, `active_since`/`active_till`, `expires_at`, `period_from`/`period_to`, `lastChangeSince`/`lastChangeTill`, nested fields, `extra_params` and `zabbix_raw_api_call`.
+- **Input** - a date-time sent without a zone (`2026-04-01 08:00:00`, `2026-04-01T08:00`) is read in that zone (before v1.38 it was read as UTC). A value with an offset or `Z`, or a Unix epoch, is taken as is. Since v1.41 the frontend's relative syntax works too, evaluated in the same zone: `now`, `now-1h`, `now-7d`, `now/d` (start of today), `now-1d/d` (start of yesterday), `now/w` (Monday 00:00), `now-1M/M`, `now/y`; units `s m h d w M y`. Offsets and roundings can be chained and apply left to right (`now-1d-2h`, `now/d+1d`). On a range end (`time_till`, `period_to`, `active_till`, `lastChangeTill`) the `/unit` rounding gives the last second of the unit, so `time_from: now/d, time_till: now/d` is the whole of today, as in the frontend. This applies to every timestamp parameter: `time_from`/`time_till`, `active_since`/`active_till`, `expires_at`, `period_from`/`period_to`, `lastChangeSince`/`lastChangeTill`, nested fields, `extra_params` and `zabbix_raw_api_call`.
 - `health_check` reports `timezone` and `now_local` per Zabbix server.
 - **PDF reports** - `report_generate` renders its reports in the resolved zone: the header's period boundaries and the "generated at" stamp name the zone (e.g. `2026-10-01 00:00 Europe/Prague`), and the backup matrix groups runs by local day.
 - **OAuth clients** (claude.ai, ChatGPT connectors) carry the zone of the portal user who consented: the user's `timezone` (Users > Edit, `[admin.users.<name>].timezone`) if set, which ranks first like a token's zone; else the zone the browser reported on the consent page, which ranks below `[zabbix.<name>].timezone` and `[server].timezone` (a hint, not an operator's setting). See `docs/OAUTH.md`.
@@ -1376,7 +1412,7 @@ All available options with detailed descriptions are in [`config.example.toml`](
 <tr><td><code>log_level</code></td><td><code>debug</code>, <code>info</code>, <code>warning</code>, <code>error</code>, or <code>critical</code></td></tr>
 <tr><td><code>log_file</code></td><td>Path to log file (parent directory must exist)</td></tr>
 <tr><td><code>auth_token</code></td><td>Bearer token for HTTP/SSE authentication (supports <code>${ENV_VAR}</code>)</td></tr>
-<tr><td><code>rate_limit</code></td><td>Max Zabbix API calls per minute per client, counted per MCP token (or client address) since 1.42.2 (default: <code>300</code>, set to <code>0</code> to disable)</td></tr>
+<tr><td><code>rate_limit</code></td><td>Max Zabbix API calls per minute per client, counted per MCP token (for OAuth per portal user of a client), tools called with a session id of the caller included (default: <code>300</code>, set to <code>0</code> to disable)</td></tr>
 <tr><td><code>require_auth</code></td><td>Refuse to start over HTTP on an address other than loopback when no client authentication is configured (no token, no <code>auth_token</code>, no OAuth). Default <code>false</code>: only a warning. Also in the admin portal (Settings, TLS and access)</td></tr>
 <tr><td><code>tools</code></td><td>Filter exposed tools by category or prefix - e.g. <code>["monitoring", "alerts"]</code> (default: all 256 tools)</td></tr>
 <tr><td><code>disabled_tools</code></td><td>Denylist counterpart to <code>tools</code> — exclude specific tool groups or prefixes</td></tr>
@@ -1398,6 +1434,7 @@ All available options with detailed descriptions are in [`config.example.toml`](
 <tr><td><code>mask_secrets</code></td><td>Replace the credentials stored in Zabbix (media type passwords, webhook tokens, a chat webhook URL saved as a media address, SNMP communities, PSKs, item and script passwords) by <code>********</code> in what the tools return (default: <code>false</code>: every answer is what Zabbix returned). While it is <code>true</code>, a write that sends the marker back is refused, and so is a configuration export that holds such a value. See <a href="docs/SECRET-MASKING.md">Secret masking</a></td></tr>
 <tr><td><code>audit_tool_calls</code></td><td>Which MCP tool calls get a row in the audit log: <code>"writes"</code> (default), <code>"all"</code> or <code>"off"</code>. See <a href="#audit-log">Audit log</a>. Since v1.46</td></tr>
 <tr><td><code>problem_min_severity</code></td><td>The lowest severity <code>problem_active_get</code> and <code>problem_history_get</code> return when the call names none: <code>"not_classified"</code>, <code>"information"</code>, <code>"warning"</code>, <code>"average"</code>, <code>"high"</code> or <code>"disaster"</code>. Empty (default) = no configured floor, the tools keep their built-in one (warning and above). See <a href="#problems-now-and-in-the-past">Problems: now and in the past</a></td></tr>
+<tr><td><code>tasks_over_restart</code></td><td>Keep background tasks over a restart (default: <code>true</code>): one file per task in <code>state/tasks/</code>, mode 0600, named by the SHA-256 digest of the task id. A finished task keeps its result for the rest of its lifetime; one that was running is answered as failed. <code>false</code> forgets every task at every restart. Needs a restart. See <a href="#tasks-api-for-long-running-tools">Tasks API</a></td></tr>
 <tr><td><code>usage_stats</code></td><td>Count requests per MCP token and tool for the Usage page (default: <code>true</code>). See <a href="#usage-statistics">Usage statistics</a></td></tr>
 <tr><td><code>usage_retention_days</code></td><td>Days the hourly request counts are kept (default: <code>30</code>, 1 to 3650)</td></tr>
 <tr><td><code>timezone</code></td><td>Zone for the <code>&lt;field&gt;_local</code> output fields and for date-times sent without a zone - IANA name (<code>Europe/London</code>), <code>UTC</code> or <code>system</code>. Fallback for every Zabbix server; <code>[zabbix.&lt;name&gt;].timezone</code> and <code>[tokens.&lt;id&gt;].timezone</code> override it. Empty (default) = ask Zabbix. See <a href="#time-zones">Time zones</a></td></tr>
@@ -1415,16 +1452,93 @@ All available options with detailed descriptions are in [`config.example.toml`](
 <tr><td><code>link_ttl</code></td><td>Seconds a stored chart and its link exist (default: <code>86400</code>, 60 to 31536000). <code>0</code> = kept until an administrator deletes it</td></tr>
 <tr><td><code>max_charts</code></td><td>Ceiling on stored charts (default: <code>200</code>, 1 to 5000). The oldest chart that expires makes room; kept charts are never dropped automatically</td></tr>
 <tr><td><code>default_output</code></td><td>What <code>graph_render</code> answers with when the call does not say: <code>"image"</code> (default) or <code>"url"</code></td></tr>
-<tr><td rowspan="5"><code>[oauth]</code></td><td><code>enabled</code></td><td>Turn the embedded OAuth 2.1 authorization server on (default: <code>false</code>). Required by ChatGPT custom apps and Claude Desktop remote connectors. Login uses <code>[admin.users.*]</code>; needs <code>[server].public_url</code>. See <a href="#oauth-21-authorization-server">OAuth 2.1 Authorization Server</a></td></tr>
+<tr><td rowspan="1"><code>[reporting]</code></td><td><code>links_over_restart</code></td><td>Keep report links over a restart (default: <code>true</code>): a stored report is a file in <code>state/reports</code>, mode 0600, named by a SHA-256 digest of its id, and its link works until <code>link_ttl</code> ends. <code>false</code> holds reports in memory and ends every link at every restart. See <a href="docs/REPORTING.md#links-over-a-restart">Links over a restart</a></td></tr>
+<tr><td rowspan="11"><code>[telemetry]</code></td><td><code>enabled</code></td><td>Send traces, metrics and logs to an OpenTelemetry collector (default: <code>false</code>). Needs the <code>otel</code> extra, which the Docker image has. See <a href="#metrics-and-opentelemetry">Metrics and OpenTelemetry</a></td></tr>
+<tr><td><code>otlp_endpoint</code></td><td>Host and port of the collector (default: <code>OTEL_EXPORTER_OTLP_ENDPOINT</code>, else <code>http://localhost:4318</code>, for gRPC <code>:4317</code>)</td></tr>
+<tr><td><code>protocol</code></td><td><code>"http"</code> (default), <code>"https"</code>, <code>"grpc"</code> or <code>"grpc+tls"</code>. <code>http</code> and <code>grpc</code> are plain text</td></tr>
+<tr><td><code>certificate_file</code></td><td>PEM file of the CA that signed the collector's certificate, for a private CA</td></tr>
+<tr><td><code>client_certificate_file</code> / <code>client_key_file</code></td><td>PEM files this server identifies itself with, for a receiver that asks for a certificate. Both or none</td></tr>
+<tr><td><code>headers</code></td><td>Sent with every export, for authentication (values support <code>${ENV_VAR}</code>)</td></tr>
+<tr><td><code>traces</code></td><td>Send traces (default: <code>true</code>)</td></tr>
+<tr><td><code>metrics</code></td><td>Send metrics (default: <code>true</code>)</td></tr>
+<tr><td><code>logs</code></td><td>Send the server's own log, INFO and above (default: <code>true</code>)</td></tr>
+<tr><td><code>sample_ratio</code></td><td>Share of the traces that is sent, 0.0 to 1.0 (default: <code>1.0</code>)</td></tr>
+<tr><td><code>service_name</code></td><td><code>service.name</code> of what is sent (default: <code>"zabbix-mcp-server"</code>)</td></tr>
+<tr><td><code>[limits]</code></td><td>(all options)</td><td>Sizes, deadlines and queue lengths that bound one request, caller or report. See <a href="#limits">Limits</a></td></tr>
+<tr><td><code>[admin]</code></td><td><code>sessions_over_restart</code></td><td>Keep portal users signed in over a restart (default: <code>true</code>): the sessions are stored in <code>state/portal-sessions/sessions.json</code>, mode 0600, the session cookie as a SHA-256 digest only. <code>false</code> signs everybody out at every restart. Needs a restart. See <a href="#admin-portal">Admin Portal</a></td></tr>
+<tr><td rowspan="6"><code>[oauth]</code></td><td><code>enabled</code></td><td>Turn the embedded OAuth 2.1 authorization server on (default: <code>false</code>). Required by ChatGPT custom apps and Claude Desktop remote connectors. Login uses <code>[admin.users.*]</code>; needs <code>[server].public_url</code>. See <a href="#oauth-21-authorization-server">OAuth 2.1 Authorization Server</a></td></tr>
 <tr><td><code>auth_code_ttl_seconds</code></td><td>Lifetime of single-use authorization codes (default: <code>600</code> = 10 min)</td></tr>
 <tr><td><code>access_token_ttl_seconds</code></td><td>Default access-token lifetime (default: <code>3600</code> = 1 h). Per-client override via <code>[oauth_clients.&lt;id&gt;].access_token_ttl_seconds</code></td></tr>
 <tr><td><code>refresh_token_ttl_seconds</code></td><td>Default refresh-token lifetime (default: <code>2592000</code> = 30 days). Per-client override via <code>[oauth_clients.&lt;id&gt;].refresh_token_ttl_seconds</code></td></tr>
+<tr><td><code>persist_refresh_tokens</code></td><td>Keep OAuth sign-ins over a restart (default: <code>true</code>): refresh tokens are stored as SHA-256 digests in <code>state/oauth-refresh-tokens.jsonl</code>, mode 0600. <code>false</code> ends every OAuth sign-in at every restart. Needs a restart. See <a href="docs/OAUTH.md#persistence">Persistence</a></td></tr>
 <tr><td><code>dynamic_registration_enabled</code></td><td>Allow RFC 7591 <code>/register</code> calls so clients self-register (default: <code>true</code>). Set <code>false</code> to lock down to manually pre-registered <code>[oauth_clients.*]</code> entries</td></tr>
 <tr><td rowspan="4"><code>[oauth_clients.&lt;id&gt;]</code></td><td><code>scope</code></td><td>RFC 7591 space-separated scope cap (e.g. <code>"monitoring extensions"</code>). Dynamic registration stores what the client asked for within <code>[oauth].default_scopes</code> (<code>*</code> by default). A request may name only scopes listed here (anything else is refused with <code>invalid_scope</code>; with no <code>scope</code> at all only a request without a <code>scope</code> parameter passes); the consent screen still enforces the operator's role cap</td></tr>
 <tr><td><code>allowed_ips</code></td><td>Per-client IP allowlist (CIDR supported). Token rejected at <code>/token</code> if the client's IP is outside the list</td></tr>
 <tr><td><code>access_token_ttl_seconds</code></td><td>Override the global access-token TTL for this client only</td></tr>
 <tr><td><code>refresh_token_ttl_seconds</code></td><td>Override the global refresh-token TTL for this client only</td></tr>
 </table>
+
+## Limits
+
+The server bounds what one request, one caller or one report may take: the size of an answer, the time of a render, the places in a queue. The defaults are generous, so that a large installation does not meet them in normal use, and the message somebody gets at a limit says which one it was. Each of them can be changed in the `[limits]` section of `config.toml`, or in the admin portal under Settings, Limits (administrators only; the portal writes only the values that differ from the default).
+
+```toml
+[limits]
+report_max_hosts = 50000
+oauth_password_check_threads = 4
+```
+
+Every option is optional and a whole number in the unit shown. A value outside its range, a value that is not a whole number and a name that is not in the table are refused when the file is loaded, with the option and its range in the message. All of them are applied without a restart, see [Changing the configuration without a restart](#changing-the-configuration-without-a-restart).
+
+| Option | Default | What it bounds, and the accepted range |
+|---|---|---|
+| **Zabbix Answers** | | |
+| `zabbix_reply_max_mib` | 1024 MiB | Largest answer of the Zabbix API that is read; a larger one is given up and the caller is asked to narrow the call. 1 to 65536 |
+| `graph_image_max_mib` | 32 MiB | Largest graph image read from the Zabbix frontend by graph_render. 1 to 4096 |
+| **Reports** | | |
+| `report_max_hosts` | 20000 | Most hosts one report covers; a larger host group is refused before any data is read. 1 to 1000000 |
+| `report_max_period_days` | 3660 days | Longest period one report may cover. 1 to 36600 |
+| `report_fetch_deadline_seconds` | 3600 seconds | Time reading the data of one report from Zabbix may take before the report is given up. 60 to 86400 |
+| `report_render_deadline_seconds` | 1800 seconds | Time rendering one report (HTML and PDF) may take before it is stopped. 30 to 86400 |
+| `report_html_max_mib` | 128 MiB | Largest HTML of one report that is handed to the PDF step. 1 to 4096 |
+| `report_pdf_max_mib` | 128 MiB | Largest PDF one report may be, when it is rendered and when it is stored for download. 1 to 4096 |
+| `report_render_memory_mib` | 8192 MiB | Address space of the process that renders a report (enforced on Linux). 1024 to 1048576 |
+| `report_concurrent_renders` | 16 | Reports generated at the same time, from the reading of their data to the PDF; further ones wait for a place. 1 to 256 |
+| `report_render_wait_seconds` | 300 seconds | Time a report waits for a place before the caller is told to try again. 1 to 86400 |
+| `report_concurrent_per_caller` | 8 | Reports of one caller generated at the same time; further ones of that caller wait for a place. 1 to 256 |
+| `report_max_rows` | 200000 | Most table rows one report holds (a network report has one for every interface of every host); a larger one is given up while its data is read. 1 to 100000000 |
+| **Template Editor** | | |
+| `template_render_deadline_seconds` | 30 seconds | Time one render of a report template in the portal (preview, check before save) may take. 5 to 3600 |
+| `template_render_memory_mib` | 1024 MiB | Address space of the process that renders a template in the portal (enforced on Linux). 512 to 1048576 |
+| `template_concurrent_renders` | 4 | Template renders of the portal at the same time, all users together; further ones wait. 1 to 256 |
+| `ai_reply_max_mib` | 32 MiB | Largest reply of the AI provider that is read when a template is generated. 1 to 1024 |
+| `ai_concurrent_generations` | 16 | Templates generated with AI at the same time, all users together. 1 to 256 |
+| `ai_concurrent_generations_per_user` | 4 | Templates one portal user generates with AI at the same time. 1 to 256 |
+| **OAuth** | | |
+| `oauth_pending_signins_per_client` | 5000 | Sign-ins of one OAuth client that are in progress at the same time; past it the oldest one expires (it is also bounded by the number for all clients). 10 to 1000000 |
+| `oauth_pending_signins_total` | 10000 | Sign-ins in progress and authorization codes not yet exchanged, all clients together. 10 to 1000000 |
+| `oauth_max_clients` | 200 | Most OAuth clients that can be registered; past it a new registration is refused until unused clients are removed. 1 to 100000 |
+| `oauth_registrations_per_address_per_hour` | 200 | Client registrations accepted from one address within an hour. 1 to 100000 |
+| `oauth_token_pairs_per_user` | 20000 | Access and refresh token pairs one portal user holds; past it that user's oldest client signs in again. 10 to 10000000 |
+| `oauth_access_tokens_total` | 50000 | OAuth access tokens kept for all users together. 100 to 10000000 |
+| `oauth_refresh_tokens_total` | 50000 | OAuth refresh tokens kept for all users together. 100 to 10000000 |
+| `oauth_password_check_threads` | 2 | Passwords checked at the same time at an OAuth sign-in; each check takes about 128 MB of memory while it runs. 1 to 64 |
+| `oauth_password_checks_waiting` | 500 | OAuth sign-ins that may wait for a password check; past it a sign-in is answered 503 and asked to try again. 1 to 100000 |
+| **Sign-In** | | |
+| `login_failures_per_account` | 500 | Failed sign-ins against one account from all addresses within 5 minutes before further attempts on it are refused. 5 to 1000000 |
+| `audit_rows_before_login_per_address_per_hour` | 300 | Audit rows written within an hour for failed sign-ins and client registrations from one address; further ones are counted, not written. 1 to 1000000 |
+| `audit_rows_before_login_per_hour` | 3000 | Audit rows written within an hour for failed sign-ins and client registrations from all addresses together, so that they cannot push the rows of signed-in actions out of the log. 1 to 10000000 |
+| **MCP Endpoint** | | |
+| `bearer_failures_per_address_per_minute` | 600 | Requests with a bearer token that is not accepted, from one address within a minute, before that address is answered 429. 10 to 1000000 |
+| `prepared_writes_per_caller` | 100 | Writes one caller has prepared with action_prepare and not yet confirmed. 1 to 100000 |
+| `prepared_writes_total` | 1000 | Prepared writes waiting for action_confirm, all callers together. 1 to 1000000 |
+| `tasks_per_caller` | 50 | Background tasks (for example report_generate run as a task) one caller holds; it is also bounded by the number for all callers. 1 to 100000 |
+| `tasks_total` | 100 | Background tasks the server holds for all callers together. 1 to 100000 |
+| `source_file_max_mib` | 64 MiB | Largest file read for source_file of a configuration import. 1 to 4096 |
+| `refused_call_audit_rows_per_minute` | 60 | Audit rows written per minute for calls of one caller that were refused before they reached Zabbix; further ones are counted, not written. 1 to 100000 |
+| `sessions_per_caller` | 5000 | MCP sessions one caller (a token, a portal user signed in with OAuth, or an address on an endpoint without authentication) holds open at the same time; a further one is answered 429 until one is closed or expires. All callers together are bounded at 10000. 1 to 1000000 |
+
+Some of them come in pairs: a limit for one client or caller is also held by the one for all of them (`oauth_pending_signins_per_client` by `oauth_pending_signins_total`, `oauth_token_pairs_per_user` by the two token totals, `prepared_writes_per_caller` by `prepared_writes_total`, `tasks_per_caller` by `tasks_total`), so raise both.
 
 ## Changing the configuration without a restart
 
@@ -1454,10 +1568,11 @@ Since v1.45 a change of `config.toml` is taken over by the running server. MCP s
 | Secrets in answers | `mask_secrets` |
 | Audit log | `audit_tool_calls` |
 | Charts, problem tools | all of `[charts]`; `problem_min_severity` of `[server]` and of each Zabbix server |
-| Limits and output | `rate_limit`, `response_max_chars`, `tools_list_cache_ttl`, `allowed_import_dirs`, `timezone` |
+| Limits and output | `rate_limit`, `response_max_chars`, `tools_list_cache_ttl`, `allowed_import_dirs`, `timezone`, all of `[limits]` (see [Limits](#limits)) |
 | Logging | `log_level`, `log_file` |
 | TLS | a new certificate and key for a server that already runs with TLS: a renewed certificate under the same path, or other paths. New connections get it; the certbot hook of `install.sh request-tls` does this on every renewal |
 | Health check, usage statistics | `health_check_interval`, `health_check_timeout`, `usage_stats`, `usage_retention_days` |
+| Metrics, OpenTelemetry | `allow_metrics` of each token; all of `[telemetry]`; `telemetry_traces`, `telemetry_metrics`, `telemetry_logs` of each token and OAuth client |
 | Reporting | branding, `[reporting]`, `[reporting.email]`, `[report_templates.*]` |
 | Portal | users (`[admin.users.*]`), `[admin.ai]`, the update check |
 | OAuth | the three lifetimes (for tokens issued from then on), the registered clients (`[oauth_clients.*]`) |
@@ -1467,6 +1582,7 @@ Since v1.45 a change of `config.toml` is taken over by the running server. MCP s
 | Setting | Why |
 |---|---|
 | `host`, `port`, `transport`, `[admin].port`, `[admin].enabled` | the listening sockets are opened at start |
+| `[admin].sessions_over_restart` | the file of portal sign-ins is opened at start |
 | `tls_cert_file` / `tls_key_file` when TLS is switched on or off | the listener is opened with or without TLS |
 | `tools`, `disabled_tools`, `register_write_tools`, `compact_output`, `validate_get_params`, `schema_constraints`, `reject_unknown_arguments`, `strip_write_params` | they are part of the tool catalog (names, schemas, descriptions), which is built at start and which clients keep |
 | `[oauth].enabled`, `login_path`, `dynamic_registration_enabled`, `default_scopes` | the OAuth endpoints are built at start |
@@ -1477,6 +1593,35 @@ Since v1.45 a change of `config.toml` is taken over by the running server. MCP s
 The server reports what waits with the value it runs with and the value in the file: in the reload line of the log, in the answer of `install.sh reload`, in the portal header ("Restart needed", with the list) and on the Dashboard ("Configuration"). The list is compared with what the server started with, so putting the old value back clears it without a restart. A setting given on the command line (`--host`, `--port`, `--transport`, as the shipped `docker-compose.yml` does) is not taken from the file at all, and a reload says so instead of asking for a restart.
 
 Over stdio there is nothing to reload: the client starts the server and starts it anew.
+
+## What a restart keeps and what it resets
+
+Since v1.51.2 a restart, an upgrade or a recreated container is meant to pass without anybody noticing. What has to outlive the process is written to `state/` in the data directory (files readable by the service account only); each of these can be switched off, and the files of an earlier run are then deleted at the next start.
+
+| What | After a restart | Switch (default on) |
+|---|---|---|
+| OAuth sign-ins | The client's access token is refused once, it presents its refresh token and carries on. Nobody signs in again. Stored: SHA-256 digests of refresh tokens | `[oauth] persist_refresh_tokens` |
+| Admin portal sign-ins | Still signed in, and a form that was open can be sent. Stored: SHA-256 digests of session cookies | `[admin] sessions_over_restart` |
+| Report links (`download_url`, `zabbix://reports/<id>`) | Open until their own lifetime ends. Stored: the PDF, under a digest of its id | `[reporting] links_over_restart` |
+| Background tasks | A finished task still answers `tasks/get` and `tasks/result`. One that was running answers `failed` with "The server was restarted while this task was running"; submit it again | `[server] tasks_over_restart` |
+| Chart links | Open as before (they were on disk already) | `[charts] links` |
+| "Last Used" of MCP tokens | Kept, as are the usage statistics | - |
+| Registered OAuth clients, MCP tokens, portal users | In `config.toml` | - |
+
+Downtime counts: a link, a task, a session or a refresh token that would have expired while the server was down is gone when it starts. Whatever ended one of these before ends it over a restart too (a revoked client, a deleted user, a changed password or role, a sign-out).
+
+What a restart still resets, each of it short-lived by design:
+
+| What | What the client or person does |
+|---|---|
+| MCP sessions (`mcp-session-id`) | The next request is answered 404, which the MCP specification defines as "start a new session": the client sends `initialize` again. Not every client library does that by itself, so a script that keeps a session id has to handle the 404. Clients on protocol 2026-07-28 have no session |
+| A sign-in that was in progress in the browser (OAuth, 10 minutes) | Start the connection from the client again |
+| A write prepared with `action_prepare` and not yet confirmed (5 minutes) | Prepare it again; nothing was written to Zabbix |
+| Counters of `GET /metrics`, the "Latest Requests" list, sign-in rate limits and lockouts | Start from zero |
+
+A start with a whole feature off (`[oauth] enabled = false`, the portal off) deletes what that feature kept. A server started over stdio keeps reports and tasks in memory only.
+
+In Docker `state/` is the `state` volume of `docker-compose.yml`; without it everything above survives `docker restart` but not a recreated container. A configuration reload (previous section) resets none of this.
 
 ## OAuth 2.1 Authorization Server
 

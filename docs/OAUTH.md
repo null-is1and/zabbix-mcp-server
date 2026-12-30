@@ -400,6 +400,11 @@ canonical URL. A token issued for `https://mcp.alpha.com` cannot be
 replayed against `https://mcp.beta.com` even if both servers share
 their token-store key material.
 
+The refresh token keeps the audience of the grant, so a refreshed token is
+bound to the same address. A client that asks for another address than
+`[server].public_url` is given a token this server refuses; the log names
+the address at its sign-in.
+
 ## Operator role cap on consent
 
 The consent screen renders the per-scope checkboxes pre-ticked
@@ -468,6 +473,64 @@ Individual tool prefixes also work as scopes; e.g. a client granted
 `graph_render` in `tools/list` (#38) and is denied any other tool
 at runtime.
 
+What a call reaches through its parameters is held to the scopes as well,
+for the two groups that hold credentials and server settings:
+
+- A `select*` parameter (for example `selectMacros` on `host_get`,
+  `selectUsers` on `mediatype_get`) or a nested object of a write (`macros`
+  in `host_create`) that belongs to a family of `users` or `administration`
+  needs that family or group in the token's scopes. So a `monitoring` token
+  reads hosts but not the list of their macros (`selectMacros`, `usermacro_get`);
+  add `usermacro` (or `users`) to allow it. This is about the macro objects,
+  not about every place a macro value shows: Zabbix puts the values of text
+  macros into the trigger names, comments and expressions it expands
+  (`expandDescription`, `expandComment`, `expandExpression` of `trigger_get`),
+  as it does for every Zabbix user who can see the trigger. Secret and vault
+  macros are not expanded there by Zabbix.
+- Selects of every other family stay allowed across groups: a `monitoring`
+  token still reads `selectParentTemplates`, `selectValueMaps`, `selectItems`,
+  `selectTriggers`, `selectInterfaces` and so on.
+- `configuration` is a scope of its own. A token that holds it (or the
+  `administration` group) exports and imports what `configuration_export` and
+  `configuration_import` cover: whole hosts and templates with their items,
+  triggers, graphs, discovery rules, web scenarios, value maps and groups,
+  and media types. An export contains the text values of the user macros of
+  those hosts and templates, and an import writes them (secret macros are
+  exported without their value). So grant `configuration` only to a token
+  that may see and write all of that; the `host`, `template` or `usermacro`
+  scope is not asked for again. Maps, images and (Zabbix 8.0) global regular
+  expressions are families of `administration` themselves and still need
+  their own scope.
+- `zabbix_raw_api_call`, `action_prepare` and `action_confirm` need the
+  `extensions` group (or the name of the tool) in the scopes, on top of the
+  scope of the method they send.
+
+The same parameters are refused for every caller when the family is
+switched off on the server with `[server].disabled_tools`. A `[server].tools`
+list names the tools that are offered: a family it leaves out is kept back in
+a select or an export only when it belongs to the `users` or `administration`
+group (`host_get` with `selectItems` works on a server that lists only
+`host`; `selectMacros` there does not).
+
+`disabled_tools` is held strictly for an export and an import as well, also
+for what they carry without naming it. With a family in `disabled_tools`:
+
+- `configuration_export` of hosts or templates is refused when `usermacro`,
+  `item`, `trigger`, `graph`, `discoveryrule` (or one of the prototype
+  families), `httptest` or `valuemap` is switched off (for templates also
+  `templatedashboard`): the export holds those objects and cannot leave them
+  out.
+- `configuration_import` and `configuration_importcompare` are refused when
+  a rule that is on reaches a family that is switched off: `hosts` or
+  `templates` also reach `usermacro`; a part rule (`items`, `triggers`,
+  `graphs`, `discoveryRules`, `httptests`, `valueMaps`, `templateDashboards`)
+  reaches the family of the part; and every part rule and `templateLinkage`
+  is a write to hosts and templates that exist, so it is refused when `host`
+  or `template` is switched off.
+
+The message names the rule or option and the family. A `[server].tools` list
+and a token scope do not apply these carried parts.
+
 ## Persistence
 
 | What | Where |
@@ -475,12 +538,45 @@ at runtime.
 | Registered clients | `[oauth_clients.<client_id>]` sections in `config.toml` (survive restart) |
 | Authorization codes | in-memory, 10-minute TTL |
 | Access tokens | in-memory, 1-hour TTL |
-| Refresh tokens | in-memory, 30-day TTL, rotated on each use |
+| Refresh tokens | in-memory and, as SHA-256 digests, in `state/oauth-refresh-tokens.jsonl` (survive restart); 30-day TTL, rotated on each use |
 
-Authorization codes and tokens vanish on server restart. That is by
-design - any in-flight session re-authorizes via the MCP client's
-auto-refresh logic; clients without refresh just trigger a fresh
-login. Refresh tokens are rotated per OAuth 2.1 §4.3.1.
+**A sign-in outlives a restart** (since v1.51.2, `[oauth] persist_refresh_tokens`,
+on by default). Authorization codes and access tokens vanish with the
+process; the client's next request is answered 401, it presents its refresh
+token and gets a new pair, without a person in a browser. Up to v1.51.1 the
+refresh tokens vanished too, and every restart or upgrade meant a new
+sign-in for everybody.
+
+What the file holds and what it does not:
+
+- **Only refresh tokens, and of each only the SHA-256 digest.** A refresh
+  token is 256 random bits, so the digest cannot be turned back, and
+  presenting a digest as a token is refused. A copy of the file signs
+  nobody in. The file is mode 0600, owned by the service account.
+- **What a refresh checks is stored with the digest:** client, scopes,
+  expiry, portal user, role, password fingerprint, time zone, audience and
+  token family. A deleted or demoted user, a changed password, a revoked
+  client and a narrowed scope end the sign-in after a restart exactly as
+  they do without one.
+- **Refresh tokens that were already used are stored too** (digest and
+  family), so a replayed one still revokes its family after a restart.
+- **A rotation is on disk before the new pair is returned**, the used token
+  and the new one in one write.
+- **A file that is damaged or was not written by this server is not used**:
+  everybody signs in again, the server logs why and writes the file anew.
+  When the file cannot be written (disk full), sign-ins keep working and the
+  file is removed rather than left without a change; the log says so.
+
+Set `persist_refresh_tokens = false` to keep the earlier behaviour; the
+file is deleted at the next start. The setting is in the portal under
+Settings - OAuth, and a change needs a restart.
+
+**Docker:** the file lives in `/etc/zabbix-mcp/state`. `docker restart`
+keeps it; a recreated container (an image upgrade) keeps it only with the
+`state` volume, which `docker-compose.yml` has since v1.51.2. Add
+`- state:/etc/zabbix-mcp/state` to a compose file written before that.
+
+Refresh tokens are rotated per OAuth 2.1 §4.3.1.
 
 ## Disabling OAuth
 

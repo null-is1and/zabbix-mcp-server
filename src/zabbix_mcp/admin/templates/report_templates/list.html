@@ -16,7 +16,7 @@
 <div class="page-header">
     <div>
         <h1 class="page-title">Report Templates</h1>
-        <p class="page-subtitle">Templates for MCP PDF reports and graph rendering — AI can generate these on demand via <code>report_generate</code> and <code>graph_render</code> tools</p>
+        <p class="page-subtitle">Templates for MCP PDF reports and graph rendering. AI can generate these on demand via <code>report_generate</code> and <code>graph_render</code> tools</p>
     </div>
     {# Create, edit, duplicate and preview: admin and operator. Delete and
        bulk delete: admin only. The same roles the handlers check. #}
@@ -60,8 +60,8 @@
     {% if can_delete_templates %}
     <div id="bulk-bar" class="bulk-bar" hidden>
         <span aria-live="polite"><span class="bulk-bar-count" id="bulk-count">0</span> <span id="bulk-noun">templates</span> selected</span>
-        <button type="button" class="btn btn-danger btn-sm" onclick="bulkDelete('template', '/templates/bulk-delete')">Delete selected</button>
-        <button type="button" class="btn btn-ghost btn-sm" onclick="bulkSelectAll(false)">Clear selection</button>
+        <button type="button" class="btn btn-danger btn-sm" onclick="bulkDelete('template', '/templates/bulk-delete')">Delete Selected</button>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="bulkSelectAll(false)">Clear Selection</button>
     </div>
     <form id="bulk-delete-form" method="post" action="/templates/bulk-delete" style="display:none;">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -133,6 +133,7 @@
 
 {% block scripts %}
 <script>
+var previewPolicy = {{ preview_csp | tojson }};
 function previewBuiltin(templateId, displayName) {
     // A custom template has a name of its own; a built-in one is named after its id.
     document.getElementById('preview-title').textContent = (displayName || templateId.replace(/_/g, ' ').replace(/\b\w/g, function(l){ return l.toUpperCase(); })) + ' - Preview';
@@ -155,8 +156,15 @@ function previewBuiltin(templateId, displayName) {
             });
         })
         .then(function(res) {
-            var html = res.text;
-            iframe.srcdoc = html;   // sandboxed: the preview runs no script
+            // The frame is sandboxed, so the preview runs no script. Read with
+            // fetch, the answer has lost its Content-Security-Policy header,
+            // and a document in srcdoc takes the policy of this page, which
+            // lets images, styles and fonts load from anywhere: a template
+            // could make the browser of whoever previews it call hosts of its
+            // author's choosing. The same policy is put in front as a <meta>.
+            var html = '<!DOCTYPE html><meta http-equiv="Content-Security-Policy" content="' +
+                previewPolicy + '">' + res.text.replace(/^\s*<!DOCTYPE[^>]*>/i, '');
+            iframe.srcdoc = html;
             status.textContent = res.ok ? '' : 'The template could not be rendered; the reason is shown below.';
         })
         .catch(function(e) {

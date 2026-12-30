@@ -26,6 +26,8 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from zabbix_mcp.limits import LimitsConfig, validate as validate_limits
+
 logger = logging.getLogger("zabbix_mcp.config")
 
 
@@ -135,6 +137,13 @@ def _is_loopback(address) -> bool:
     return parsed.is_loopback or bool(mapped and mapped.is_loopback)
 
 
+_FORWARDED_HEADERS = frozenset({b"x-forwarded-for", b"x-forwarded-proto", b"x-forwarded-host"})
+# What tells that a request was passed on by a proxy. Only the X-Forwarded-*
+# ones are ever believed (from a listed proxy); the other two are what a proxy
+# may be set up to send instead.
+_PROXY_HEADERS = _FORWARDED_HEADERS | {b"forwarded", b"x-real-ip"}
+
+
 def resolve_forwarded(scope: dict, is_trusted) -> dict:
     """Make a request that came through a trusted proxy look like the client's own.
 
@@ -151,7 +160,7 @@ def resolve_forwarded(scope: dict, is_trusted) -> dict:
     what it reports in ``X-Forwarded-Proto`` and ``FORWARDED_BY`` to the
     proxy's own address. For anybody else the headers are not believed: the
     scope comes back as it is, or, for a loopback peer that sends
-    ``X-Forwarded-For`` (a local proxy nobody listed), marked ``UNVOUCHED``.
+    a forwarding header (a local proxy nobody listed), marked ``UNVOUCHED``.
     """
     if scope.get("type") not in ("http", "websocket"):
         return scope
@@ -159,12 +168,15 @@ def resolve_forwarded(scope: dict, is_trusted) -> dict:
     peer = client[0] if client else None
     headers = scope.get("headers") or []
     if not is_trusted(peer):
-        if _is_loopback(peer) and any(k == b"x-forwarded-for" for k, _ in headers):
+        if _is_loopback(peer) and any(k in _PROXY_HEADERS for k, _ in headers):
             # A local process that forwards somebody else's request and is not
             # listed: who that somebody is, nobody vouched for. Until v1.41
             # uvicorn resolved such a proxy itself; taking it for a local
             # client now would open every allowlist that contains 127.0.0.1.
             # The address-based allow decisions refuse it (UNVOUCHED).
+            # Any header a proxy adds says so, not X-Forwarded-For alone: a
+            # proxy set up to send only X-Forwarded-Proto, X-Real-IP or
+            # Forwarded passed for a local client.
             return dict(scope, **{UNVOUCHED: True})
         return scope
     # several header lines are one list, in the order they were sent
@@ -183,7 +195,6 @@ def resolve_forwarded(scope: dict, is_trusted) -> dict:
     return resolved
 
 
-_FORWARDED_HEADERS = frozenset({b"x-forwarded-for", b"x-forwarded-proto", b"x-forwarded-host"})
 
 
 def ignored_forwarded_warner(is_trusted, *, limit: int = 8):
@@ -446,6 +457,9 @@ class ServerConfig:
     # Request statistics per MCP token (issue #116): counted per token, tool
     # and hour, kept this many days next to the audit log.
     usage_stats: bool = True
+    # Background tasks (report_generate run as a task) kept over a restart:
+    # one file per task in state/tasks. Off, a restart forgets every task.
+    tasks_over_restart: bool = True
     # The switch above every [zabbix.<name>].user_token. Off by default:
     # passing a caller's own Zabbix token through is something an operator
     # decides for the installation first and for a Zabbix server second.
@@ -534,6 +548,11 @@ class ReportingConfig:
     # URL, deliberately usable without a bearer token so the operator can
     # simply open it. Set false to hand out the MCP link only.
     download_urls: bool = True
+    # Keep stored reports in state/reports of the data directory, so a link
+    # handed out before a restart still works after it, until its own
+    # lifetime ends. False: reports are held in memory only, as before
+    # v1.51.2, and every restart ends every link.
+    links_over_restart: bool = True
     email: ReportEmailConfig = field(default_factory=ReportEmailConfig)
 
 
@@ -563,6 +582,52 @@ class ChartsConfig:
     default_output: str = "image"
 
 
+#: [telemetry].protocol -> whether the connection is encrypted
+TELEMETRY_PROTOCOLS = {"http": False, "https": True, "grpc": False, "grpc+tls": True}
+#: what OpenTelemetry itself calls OTLP over HTTP: accepted, the scheme of the address decides about TLS
+TELEMETRY_HTTP_PROTOBUF = "http/protobuf"
+#: files of [telemetry] that only a TLS connection uses
+TELEMETRY_FILES = ("certificate_file", "client_certificate_file", "client_key_file")
+
+
+@dataclass(frozen=True)
+class TelemetryConfig:
+    """Traces, metrics and logs sent to an OpenTelemetry collector (issue #128).
+
+    Off by default; needs the optional packages of the ``otel`` extra. What an
+    option leaves empty is taken from the standard ``OTEL_EXPORTER_OTLP_*``
+    environment variables, then from their defaults (docs/TELEMETRY.md).
+    """
+
+    enabled: bool = False
+    # "http", "https", "grpc" or "grpc+tls"; empty = OTEL_EXPORTER_OTLP_PROTOCOL, else HTTP,
+    # encrypted when the address is an https:// one
+    protocol: str = ""
+    # The base address of the collector. Always with http:// (plain text) or
+    # https:// (TLS) here; in the file the protocol says it, and it can be left out.
+    otlp_endpoint: str = ""
+    # PEM file of the CA that signed the collector's certificate, when it is
+    # not one of the public ones.
+    certificate_file: str = ""
+    # PEM files of this server's own certificate and key, for a receiver that
+    # asks for one (mutual TLS). Only together. All three files are used over
+    # https:// and ignored over http://.
+    client_certificate_file: str = ""
+    client_key_file: str = ""
+    # Sent with every export (gRPC: metadata). Credentials: never logged,
+    # never shown in the portal, ${ENV_VAR} is resolved in the values.
+    headers: dict[str, str] = field(default_factory=dict, repr=False)
+    traces: bool = True
+    metrics: bool = True
+    # The server's own log records, INFO and above, at [server].log_level
+    logs: bool = True
+    # Share of the traces that is kept, 0.0 to 1.0. A trace the client began
+    # follows the client's decision.
+    sample_ratio: float = 1.0
+    # service.name; empty = OTEL_SERVICE_NAME, else "zabbix-mcp-server"
+    service_name: str = ""
+
+
 @dataclass(frozen=True)
 class AdminAIConfig:
     """Admin portal AI assistant (report template generator).
@@ -577,16 +642,13 @@ class AdminAIConfig:
     # Supported providers: anthropic | openai | gemini | azure-openai | ollama | mistral | groq
     provider: str = ""
     api_key: str = ""  # supports ${ENV_VAR} expansion; optional for Ollama
-    model: str = ""  # empty = provider default (e.g. claude-sonnet-4-6)
+    model: str = ""  # empty = provider default (zabbix_mcp.admin.ai_template)
     # Custom endpoint for Ollama / Azure OpenAI / self-hosted deployments.
     # Ignored for providers with a canonical API host.
     api_base: str = ""
-    max_tokens: int = 8000
-    # Large reasoning models (Claude Opus, GPT-5) can take 90-150s for
-    # a full template; 60s was too aggressive and routinely timed out
-    # in the admin portal. 180s leaves headroom without making the UI
-    # wait forever on a truly stuck call.
-    timeout: int = 180
+    max_tokens: int = 16000
+    # A reasoning model can take minutes for a full template.
+    timeout: int = 300
 
 
 @dataclass(frozen=True)
@@ -627,6 +689,10 @@ class OAuthConfig:
     auth_code_ttl_seconds: int = 600         # 10 min  (OAuth 2.1 §4.1.3)
     access_token_ttl_seconds: int = 3600     # 1 hour
     refresh_token_ttl_seconds: int = 30 * 24 * 3600  # 30 days, rotated
+    # Keep the refresh tokens over a restart, as SHA-256 digests in
+    # state/oauth-refresh-tokens.jsonl (issue #132). Off: every restart
+    # ends every OAuth sign-in, as before v1.51.2.
+    persist_refresh_tokens: bool = True
 
 
 @dataclass(frozen=True)
@@ -639,6 +705,9 @@ class AppConfig:
     oauth: OAuthConfig = field(default_factory=OAuthConfig)
     reporting: ReportingConfig = field(default_factory=ReportingConfig)
     charts: ChartsConfig = field(default_factory=ChartsConfig)
+    telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
+    # [limits]: what one request, caller or report may take (zabbix_mcp.limits)
+    limits: LimitsConfig = field(default_factory=LimitsConfig)
     # [zabbix.X] sections that failed validation at load time and were
     # skipped (name -> human-readable reason). The admin portal shows
     # these as "config error" instead of the misleading "needs restart"
@@ -1086,6 +1155,122 @@ def _expand_tool_groups(tools: list[str]) -> list[str]:
     return list(dict.fromkeys(expanded))  # deduplicate, preserve order
 
 
+def _telemetry_config(raw: object) -> TelemetryConfig:
+    """The ``[telemetry]`` section, validated whether it is switched on or not."""
+    if raw is None:
+        return TelemetryConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("'[telemetry]' must be a table")
+
+    def text(key: str) -> str:
+        value = raw.get(key, "")
+        if value is None or value == "":
+            return ""
+        if not isinstance(value, str):
+            raise ConfigError(f"'[telemetry].{key}' must be text in quotes, got {value!r}")
+        return value.strip()
+
+    enabled = _bool_setting(raw, "enabled", False, "[telemetry]")
+    protocol = text("protocol").lower()
+    if protocol and protocol not in TELEMETRY_PROTOCOLS and protocol != TELEMETRY_HTTP_PROTOBUF:
+        raise ConfigError("'[telemetry].protocol' must be \"http\", \"https\", \"grpc\" or \"grpc+tls\", "
+                          f"got {protocol!r}")
+    ratio = raw.get("sample_ratio", 1.0)
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not 0 <= ratio <= 1:
+        raise ConfigError("'[telemetry].sample_ratio' must be a number from 0.0 to 1.0")
+    endpoint = text("otlp_endpoint")
+    if enabled:
+        endpoint = _resolve_env_vars(endpoint)
+    if endpoint and not _ENV_VAR_RE.search(endpoint):
+        endpoint = otlp_address(endpoint, protocol)
+    files = {key: text(key) for key in TELEMETRY_FILES}
+    if not endpoint.startswith("http://"):
+        # with a plain text address none of them is used, whatever they say
+        for key, path in files.items():
+            if path and not os.path.isabs(path):
+                raise ConfigError(f"'[telemetry].{key}' must be an absolute path, got {path!r}")
+        if bool(files["client_certificate_file"]) != bool(files["client_key_file"]):
+            missing = "client_key_file" if files["client_certificate_file"] else "client_certificate_file"
+            raise ConfigError(f"'[telemetry].{missing}' is missing: the client certificate and its key are "
+                              "only used together")
+    return TelemetryConfig(
+        enabled=enabled, protocol=protocol, otlp_endpoint=endpoint, **files,
+        headers=parse_telemetry_headers(raw.get("headers"), resolve=enabled),
+        traces=_bool_setting(raw, "traces", True, "[telemetry]"),
+        metrics=_bool_setting(raw, "metrics", True, "[telemetry]"),
+        logs=_bool_setting(raw, "logs", True, "[telemetry]"),
+        sample_ratio=float(ratio), service_name=text("service_name"))
+
+
+def otlp_address(endpoint: str, protocol: str) -> str:
+    """The address with its scheme, which the protocol gives when it has none.
+
+    Raises ConfigError for an address nothing could be sent to, and for one
+    that contradicts the protocol. The value is quoted only where it cannot
+    hold a credential."""
+    from urllib.parse import urlsplit
+    where = "'[telemetry].otlp_endpoint'"
+    tls = TELEMETRY_PROTOCOLS.get(protocol)
+    if tls is not None:
+        scheme = "https://" if tls else "http://"
+        if "://" not in endpoint:
+            endpoint = scheme + endpoint
+        elif endpoint.lower().startswith(("http://", "https://")) and not endpoint.lower().startswith(scheme):
+            other = {"http": "https", "https": "http", "grpc": "grpc+tls", "grpc+tls": "grpc"}[protocol]
+            raise ConfigError(f"{where} starts with {'http' if tls else 'https'}://, but protocol = \"{protocol}\" is "
+                              f"{'encrypted' if tls else 'plain text'}: use protocol = \"{other}\", or leave the "
+                              "http:// or https:// out of the address")
+    try:
+        parts = urlsplit(endpoint)
+        host, _port = parts.hostname, parts.port
+    except ValueError as e:
+        raise ConfigError(f"{where} is not a valid address: {e}") from None
+    if parts.scheme not in ("http", "https") or not host or any(c.isspace() for c in endpoint):
+        raise ConfigError(f"{where} must be the address of the collector, e.g. \"otel-collector.example.com:4318\"; "
+                          "without a protocol it has to start with http:// (plain text) or https:// (TLS)")
+    if "@" in parts.netloc:
+        raise ConfigError(f"{where} must not hold a user name or password; send credentials in [telemetry].headers")
+    if parts.query or parts.fragment:
+        raise ConfigError(f"{where} must not have a query string or fragment")
+    path = parts.path.rstrip("/")
+    if path.endswith(("/v1/traces", "/v1/metrics", "/v1/logs")):
+        raise ConfigError(f"{where} is the base address of the collector: leave out {path[path.rindex('/v1/'):]}, "
+                          "it is added for each signal")
+    if protocol.startswith("grpc") and path:
+        raise ConfigError(f"{where} cannot have a path with protocol = \"{protocol}\" (got {path!r})")
+    # the scheme in lower case: what reads the address later looks for "http://"
+    scheme, sep, rest = endpoint.partition("://")
+    return scheme.lower() + sep + rest
+
+
+_HEADER_NAME_RE = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}")
+
+
+def parse_telemetry_headers(value: object, *, resolve: bool) -> dict[str, str]:
+    """``[telemetry].headers`` as a mapping; *resolve* replaces ``${VAR}``.
+    A message names the header, never its value: that is a credential."""
+    if value is None or value == "":
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError("'[telemetry].headers' must be a table of names and values, "
+                          "e.g. { Authorization = \"Bearer ${OTLP_TOKEN}\" }")
+    headers: dict[str, str] = {}
+    for name, content in value.items():
+        if not _HEADER_NAME_RE.fullmatch(str(name)):
+            raise ConfigError(f"'[telemetry].headers': {str(name)[:40]!r} is not a header name")
+        if str(name).lower() in (other.lower() for other in headers):
+            raise ConfigError(f"'[telemetry].headers' has {name} twice (letter case does not count)")
+        if not isinstance(content, str):
+            raise ConfigError(f"'[telemetry].headers': the value of {name} must be text in quotes")
+        content = (_resolve_env_vars(content) if resolve else content).strip()
+        if not all(" " <= ch <= "~" for ch in content):
+            raise ConfigError(f"'[telemetry].headers': the value of {name} may hold printable ASCII characters only")
+        if not content:
+            raise ConfigError(f"'[telemetry].headers': the value of {name} is empty")
+        headers[str(name)] = content
+    return headers
+
+
 class ConfigError(Exception):
     """Raised when configuration is invalid."""
 
@@ -1116,6 +1301,79 @@ def _warn_misplaced_server_options(raw: dict) -> None:
                 "[report_templates.%s] block below the last [server] option.",
                 ", ".join(stray), name, name,
             )
+
+
+def refuse_blank_auth_token(config: "AppConfig") -> None:
+    """Raise when ``[server].auth_token`` is written in the file, holds nothing,
+    and nothing else authenticates the clients.
+
+    ``auth_token = "${MCP_AUTH_TOKEN}"`` with the variable set but empty (the
+    shipped compose file always defines it) was taken for "no token": the
+    operator had asked for a token and the endpoint was open, with a line in
+    the log. Like an empty Zabbix ``api_token`` it now stops the start. Only
+    for the HTTP transports: over stdio there is no endpoint and the option is
+    not used. ``load_config`` calls this for the transport the file names, the
+    command line for a ``--transport`` that overrides it.
+
+    Not with a token in ``[tokens.*]`` or with OAuth on: the endpoint asks for
+    a token then, and the line is what the migration of the old ``auth_token``
+    to ``[tokens.legacy]`` leaves behind once the variable is taken out of
+    ``.env``. That start gets a warning (``load_config``).
+    """
+    if getattr(config, "_auth_token_blank", False):
+        raise ConfigError(
+            "'[server].auth_token' is set but empty (an environment variable that is empty, "
+            "for example MCP_AUTH_TOKEN?), and no [tokens.*] or OAuth is configured: the MCP "
+            "endpoint would accept requests without authentication. Give it a value, or remove "
+            "the auth_token line from config.toml if clients are not to authenticate")
+
+
+def _authenticates_without_auth_token(raw: dict, oauth_enabled: bool) -> bool:
+    """Whether the server asks its clients for a token without ``auth_token``:
+    OAuth is on, or ``[tokens.*]`` holds a token the token store loads (counted
+    as the server counts them at start, a revoked or expired one included)."""
+    if oauth_enabled:
+        return True
+    tokens = raw.get("tokens")
+    if not isinstance(tokens, dict) or not tokens:
+        return False
+    try:
+        from zabbix_mcp.token_store import TokenStore
+        store = TokenStore()
+        store.load_from_config(tokens)
+        return store.token_count > 0
+    except Exception:  # noqa: BLE001 - a table the store cannot read is no token
+        return False
+
+
+def _default_scopes_setting(oauth_raw: dict, enabled: bool) -> list:
+    """``[oauth].default_scopes`` as a list; ``["*"]`` when the option is absent.
+
+    The list is the most a client that registers itself may ask for. A value
+    that is not a list (``default_scopes = "monitoring"``), an entry that is
+    not text, or a list with no scope in it used to load as "no limit": the
+    operator wrote a restriction and got none. With OAuth on that is refused.
+    With OAuth off nothing reads the value, so a file that loaded before
+    still loads, with a warning.
+    """
+    if "default_scopes" not in oauth_raw:
+        return ["*"]
+    value = oauth_raw["default_scopes"]
+    if not isinstance(value, list):
+        problem = f"must be a list of scope names, e.g. [\"monitoring\"] (got {type(value).__name__})"
+    elif not all(isinstance(entry, str) for entry in value):
+        problem = "must be a list of scope names in quotes"
+    elif not any(entry.strip() for entry in value):
+        problem = "names no scope"
+    else:
+        return value
+    message = (f"'[oauth].default_scopes' {problem}. List the scopes a client that registers "
+               "itself may ask for, or [\"*\"] for no limit")
+    if enabled:
+        raise ConfigError(message)
+    logger.warning("%s. Ignored while [oauth].enabled is false; the server will not start "
+                   "with OAuth on until it is corrected.", message)
+    return ["*"]
 
 
 def load_config(path: str | Path) -> AppConfig:
@@ -1349,13 +1607,28 @@ def load_config(path: str | Path) -> AppConfig:
             or not 1 <= usage_retention_raw <= 3650):
         raise ConfigError("'usage_retention_days' must be an integer from 1 to 3650 (days)")
 
+    # A token that is written in the file and holds nothing after the
+    # environment is filled in ("${MCP_AUTH_TOKEN}" with the variable empty,
+    # or nothing but blanks) is no token; over HTTP it is refused below
+    # (refuse_blank_auth_token). auth_token = "" is the way to write "none",
+    # as for the other options of this section, and stays that.
+    auth_token_raw = server_raw.get("auth_token")
+    auth_token_blank = False
+    if isinstance(auth_token_raw, str) and auth_token_raw:
+        auth_token_raw = _resolve_env_vars(auth_token_raw)
+        auth_token_blank = not auth_token_raw.strip()
+    elif auth_token_raw:
+        auth_token_raw = _resolve_env_vars(auth_token_raw)
+    else:
+        auth_token_raw = None
+
     server_config = ServerConfig(
         transport=transport,
         host=server_raw.get("host", "127.0.0.1"),
         port=port,
         log_level=log_level,
         log_file=log_file,
-        auth_token=_resolve_env_vars(server_raw["auth_token"]) if server_raw.get("auth_token") else None,
+        auth_token=None if auth_token_blank else auth_token_raw,
         rate_limit=rate_limit,
         tools=tools_filter,
         disabled_tools=disabled_tools_filter,
@@ -1380,6 +1653,7 @@ def load_config(path: str | Path) -> AppConfig:
         health_check_interval=health_interval_raw,
         health_check_timeout=health_timeout_raw,
         usage_stats=usage_stats_raw,
+        tasks_over_restart=_bool_setting(server_raw, "tasks_over_restart", True, "[server]"),
         allow_user_token=_bool_setting(server_raw, "allow_user_token", False, "[server]"),
         mask_secrets=_bool_setting(server_raw, "mask_secrets", False, "[server]"),
         audit_tool_calls=_audit_tool_calls_setting(server_raw.get("audit_tool_calls", "writes")),
@@ -1439,8 +1713,8 @@ def load_config(path: str | Path) -> AppConfig:
         api_key=str(ai_raw.get("api_key", "") or "").strip(),
         model=str(ai_raw.get("model", "") or "").strip(),
         api_base=str(ai_raw.get("api_base", "") or "").strip(),
-        max_tokens=_int_setting(ai_raw, "max_tokens", 8000, "[admin.ai]"),
-        timeout=_int_setting(ai_raw, "timeout", 180, "[admin.ai]"),
+        max_tokens=_int_setting(ai_raw, "max_tokens", 16000, "[admin.ai]"),
+        timeout=_int_setting(ai_raw, "timeout", 300, "[admin.ai]"),
     )
 
     # Optional [oauth] block for the embedded OAuth 2.1 AS. Missing
@@ -1449,17 +1723,17 @@ def load_config(path: str | Path) -> AppConfig:
     # issuer URL on metadata documents is reachable from remote
     # clients (Claude Desktop, ChatGPT custom apps).
     oauth_raw = raw.get("oauth", {}) or {}
-    default_scopes_raw = oauth_raw.get("default_scopes", ["*"])
-    if not isinstance(default_scopes_raw, list):
-        default_scopes_raw = ["*"]
+    oauth_enabled = _bool_setting(oauth_raw, "enabled", False, "[oauth]")
+    default_scopes_raw = _default_scopes_setting(oauth_raw, oauth_enabled)
     oauth_cfg = OAuthConfig(
-        enabled=_bool_setting(oauth_raw, "enabled", False, "[oauth]"),
+        enabled=oauth_enabled,
         login_path=str(oauth_raw.get("login_path", "/oauth/login") or "/oauth/login"),
         dynamic_registration_enabled=_bool_setting(oauth_raw, "dynamic_registration_enabled", True, "[oauth]"),
         default_scopes=[str(s) for s in default_scopes_raw],
         auth_code_ttl_seconds=_int_setting(oauth_raw, "auth_code_ttl_seconds", 600, "[oauth]"),
         access_token_ttl_seconds=_int_setting(oauth_raw, "access_token_ttl_seconds", 3600, "[oauth]"),
         refresh_token_ttl_seconds=_int_setting(oauth_raw, "refresh_token_ttl_seconds", 30 * 24 * 3600, "[oauth]"),
+        persist_refresh_tokens=_bool_setting(oauth_raw, "persist_refresh_tokens", True, "[oauth]"),
     )
 
     # ------------------------------------------------------------------
@@ -1527,6 +1801,7 @@ def load_config(path: str | Path) -> AppConfig:
         link_ttl=link_ttl_raw,
         link_max_reports=link_max_raw,
         download_urls=download_urls_raw,
+        links_over_restart=_bool_setting(reporting_raw, "links_over_restart", True, "[reporting]"),
         email=email_cfg,
     )
 
@@ -1552,24 +1827,49 @@ def load_config(path: str | Path) -> AppConfig:
         default_output=chart_output_raw,
     )
 
-    if transport != "stdio" and "auth_token" in server_raw and server_raw.get("auth_token") is not None \
-            and not _resolve_env_vars(str(server_raw["auth_token"])).strip():
-        # auth_token = "${MCP_AUTH_TOKEN}" with the variable set but empty
-        # (the shipped compose file always defines it): the loader took
-        # that for "no token" without a word, and the endpoint was open.
-        import sys as _sys
-        _message = (
-            "[server].auth_token is set but empty (an empty environment variable?). "
-            "No token is required by it: unless [tokens.*] or OAuth is configured, "
-            "the MCP endpoint accepts requests WITHOUT authentication."
-        )
-        logger.warning(_message)
-        print(f"WARNING: {_message}", file=_sys.stderr)
+    # [limits]: every key optional; the list of options, their ranges and the
+    # checks are in zabbix_mcp.limits. The values are put into the running
+    # server at start and by the reload, not here: this loader also only
+    # checks a file (--check-config, the portal before a save).
+    limits_raw = raw.get("limits", {})
+    if limits_raw is None:
+        limits_raw = {}
+    if not isinstance(limits_raw, dict):
+        raise ConfigError("'[limits]' must be a table")
+    limits_clean, limits_problems = validate_limits(limits_raw)
+    if limits_problems:
+        raise ConfigError(" ".join(limits_problems))
 
-    return AppConfig(
+    config = AppConfig(
         server=server_config, zabbix_servers=zabbix_servers,
         admin_ai=admin_ai, oauth=oauth_cfg,
         skipped_zabbix_servers=dict(skipped_servers),
         reporting=reporting_cfg,
         charts=charts_cfg,
+        telemetry=_telemetry_config(raw.get("telemetry")),
+        limits=LimitsConfig(**limits_clean),
     )
+    if transport != "stdio" and server_raw.get("auth_token") == "":
+        # written out as "none": said as before, the endpoint is open unless
+        # [tokens.*] or OAuth is configured
+        import sys as _sys
+        _message = (
+            "[server].auth_token is set but empty. No token is required by it: unless "
+            "[tokens.*] or OAuth is configured, the MCP endpoint accepts requests WITHOUT "
+            "authentication."
+        )
+        logger.warning(_message)
+        print(f"WARNING: {_message}", file=_sys.stderr)
+    if auth_token_blank and _authenticates_without_auth_token(raw, oauth_cfg.enabled):
+        if transport != "stdio":
+            logger.warning(
+                "[server].auth_token is set but empty (an empty environment variable?) and is "
+                "ignored: clients authenticate with [tokens.*] or OAuth. Remove the auth_token "
+                "line from config.toml.")
+    elif auth_token_blank:
+        # remembered for a start over HTTP that the command line asks for
+        # (--transport) while the file says stdio: see refuse_blank_auth_token
+        object.__setattr__(config, "_auth_token_blank", True)
+        if transport != "stdio":
+            refuse_blank_auth_token(config)
+    return config

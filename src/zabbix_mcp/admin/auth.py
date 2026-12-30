@@ -17,6 +17,8 @@
 
 """Admin portal authentication: password hashing, sessions, login."""
 
+import base64
+import contextlib
 import hashlib
 import hmac
 import os
@@ -25,6 +27,7 @@ import threading
 import time
 import logging
 from dataclasses import dataclass
+from typing import Any
 
 logger = logging.getLogger("zabbix_mcp.admin")
 
@@ -113,6 +116,23 @@ def generate_password(length: int = 16) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
+PORTAL_ROLES = ("admin", "operator", "viewer")
+
+
+def portal_role(value: object) -> str:
+    """The role a session is given for what config.toml says: the value itself
+    when it is one of the three roles, ``viewer`` for anything else.
+
+    The portal only ever writes the three, but the file is also edited by
+    hand, and a role spelled ``Viewer`` or ``readonly`` was no role the
+    handlers knew: the ones that refused only ``viewer`` let it create and
+    regenerate tokens and write report templates. Nothing is guessed from a
+    misspelling (``Admin`` is not an admin): the least role is the safe one.
+    """
+    role = str(value) if value is not None else ""
+    return role if role in PORTAL_ROLES else "viewer"
+
+
 @dataclass
 class Session:
     """Admin portal session."""
@@ -127,6 +147,28 @@ class Session:
     # sha256 of the password hash the user logged in with: a password changed since
     # (by an admin, after a compromise) ends the session
     password_fingerprint: str = ""
+    # sha256 of the token: the name of the session in the file that keeps it
+    # over a restart (the token itself is never written)
+    digest: str = ""
+
+
+def session_digest(token: str) -> str:
+    """What the file of sessions holds in place of the cookie."""
+    return hashlib.sha256(str(token).encode("utf-8", "replace")).hexdigest()
+
+
+def csrf_token_for(token: str) -> str:
+    """The CSRF token of the session with the cookie *token*.
+
+    Derived from the cookie with a keyed hash, so nothing has to be stored
+    for it: after a restart the cookie comes back with the first request and
+    gives the same value, and a form of a page that was open before the
+    restart is still accepted. It says nothing about the cookie (384 random
+    bits behind HMAC-SHA-256), is another value than the digest in the file,
+    and changes with the cookie at every sign-in, as the random one did.
+    """
+    raw = hmac.new(str(token).encode("utf-8", "replace"), b"zabbix-mcp portal csrf token", hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
 def password_fingerprint(password_hash: str) -> str:
@@ -186,22 +228,137 @@ def user_still_valid(config_path: str | None, username: str, role: str | None,
     from zabbix_mcp.config import user_disabled
     if user is None or user_disabled(user):
         return False
-    if role is not None and str(user.get("role", "viewer")) != str(role):
+    # compared as the roles they count as: a session holds portal_role() of the value
+    if role is not None and portal_role(user.get("role", "viewer")) != portal_role(role):
         return False
     if fingerprint and password_fingerprint(user.get("password_hash", "")) != fingerprint:
         return False
     return True
 
 
+# A session of the file that says it began this far in the future was not
+# written by this server (a clock set back by more than this over a restart
+# ends the sign-ins of that time, nothing else).
+_CLOCK_SLACK = 300
+
+
 class SessionManager:
-    """In-memory session store for admin portal."""
+    """The sessions of the admin portal: in memory, and with *session_file*
+    (``admin.session_file.SessionFile``) kept over a restart of the server.
+
+    The file holds no cookie, only its digest. A session read from it is
+    therefore without its token until the cookie comes back: it waits in
+    ``_restored`` under its digest, is checked against the user in
+    *config_path* at that moment, and moves to ``_sessions`` from there on.
+    """
 
     SESSION_DURATION = 8 * 3600  # 8 hours
 
-    def __init__(self, signing_key: str) -> None:
+    def __init__(self, signing_key: str, session_file: Any = None, config_path: str | None = None) -> None:
         self._sessions: dict[str, Session] = {}
+        # digest of the cookie -> session of the run before, not used yet
+        self._restored: dict[str, Session] = {}
         self._signing_key = signing_key
         self._lock = threading.RLock()
+        self._file = session_file
+        self._config_path = config_path
+        # what the file holds now (digest -> record): a change is written
+        # when it is one, and only then
+        self._written: dict[str, dict] | None = None
+        if self._file is not None:
+            try:
+                self._restore()
+            except Exception:  # noqa: BLE001 - the portal starts without the sessions of the last run
+                logger.exception("Admin portal: the sign-ins of the last run could not be restored")
+                self._restored = {}
+
+    # -- kept over a restart ----------------------------------------------
+
+    def _restore(self) -> None:
+        """Take over the sessions the file holds that are still good."""
+        records = self._file.load()
+        now = time.time()
+        users = portal_users(self._config_path) if self._config_path else None
+        dropped = 0
+        for digest, record in records.items():
+            created, expires = record["c"], record["e"]
+            # the 8 hours count from the sign-in, whatever the file says, and
+            # the time the server was down counts as any other
+            expires = min(expires, created + self.SESSION_DURATION)
+            if created > now + _CLOCK_SLACK or expires <= now:
+                dropped += 1
+                continue
+            # Known now already: a user deleted, disabled, demoted or given a
+            # new password while the server was down. With a config.toml that
+            # cannot be read at this moment the answer waits for the first use.
+            if users is not None and not user_still_valid(self._config_path, record["u"], record["r"], record["p"]):
+                dropped += 1
+                continue
+            self._restored[digest] = Session(
+                user=record["u"], role=record["r"], token="", created_at=created, expires_at=expires,
+                ip=record["ip"], csrf_token="", password_fingerprint=record["p"], digest=digest)
+        # written anew at every start: without what was dropped, and it shows
+        # at once when the directory cannot be written
+        self._save()
+        if records:
+            logger.info("Admin portal: %d sign-in(s) kept over the restart, %d ended (expired, or the user "
+                        "was deleted or changed)", len(self._restored), dropped)
+
+    def _records(self) -> dict[str, dict]:
+        from zabbix_mcp.admin.session_file import MAX_SESSIONS
+        live = [s for s in list(self._sessions.values()) + list(self._restored.values())
+                # without a fingerprint a changed password could not end the
+                # session after a restart: such a session is not kept
+                if s.digest and s.password_fingerprint]
+        if len(live) > MAX_SESSIONS:
+            live = sorted(live, key=lambda s: s.created_at)[-MAX_SESSIONS:]
+        return {s.digest: {"u": s.user, "r": s.role, "p": s.password_fingerprint,
+                           "c": s.created_at, "e": s.expires_at, "ip": str(s.ip)[:64]} for s in live}
+
+    def _save(self) -> None:
+        """Bring the file up to what is in memory (caller holds the lock).
+        Never raises: the sessions do not depend on the disk."""
+        if self._file is None:
+            return
+        try:
+            records = self._records()
+            if records == self._written and self._file.problem is None:
+                return
+            self._written = records if self._file.save(records) else None
+        except Exception:  # noqa: BLE001
+            self._written = None
+            logger.debug("Admin portal: the file of sign-ins was not written", exc_info=True)
+
+    def _take_over(self, token: str) -> Session | None:
+        """The session of the last run whose cookie *token* is, checked and
+        given its token; None when there is none or it is no longer good
+        (caller holds the lock)."""
+        digest = session_digest(token)
+        session = self._restored.get(digest)
+        if session is None:
+            return None
+        if time.time() > session.expires_at:
+            del self._restored[digest]
+            self._save()
+            return None
+        if self._config_path:
+            if portal_users(self._config_path) is None:
+                # config.toml cannot be read right now: nobody is vouched
+                # for, and the session waits (see AdminApp._get_session)
+                return None
+            if not user_still_valid(self._config_path, session.user, session.role, session.password_fingerprint):
+                del self._restored[digest]
+                self._save()
+                logger.info("Session of '%s' from before the restart ended: the user was deleted or changed",
+                            session.user)
+                return None
+        del self._restored[digest]
+        session.token = token
+        session.csrf_token = csrf_token_for(token)
+        self._sessions[token] = session
+        return session
+
+    # -- the sessions ------------------------------------------------------
 
     def destroy_user_sessions(self, user: str, keep: str | None = None) -> int:
         """End every session of *user* (but the token *keep*). Returns how many."""
@@ -209,9 +366,17 @@ class SessionManager:
             gone = [t for t, s in self._sessions.items() if s.user == user and t != keep]
             for token in gone:
                 del self._sessions[token]
-        if gone:
-            logger.info("Ended %d session(s) of user '%s'", len(gone), user)
-        return len(gone)
+            kept_digest = session_digest(keep) if keep else None
+            waiting = [d for d, s in self._restored.items() if s.user == user and d != kept_digest]
+            for digest in waiting:
+                del self._restored[digest]
+            # also when nothing ended: the session that is kept may have been
+            # given a new role or password fingerprint just before this call
+            self._save()
+        count = len(gone) + len(waiting)
+        if count:
+            logger.info("Ended %d session(s) of user '%s'", count, user)
+        return count
 
     def create_session(self, user: str, role: str, ip: str, password_fingerprint: str = "") -> str:
         """Create a new session, return session token."""
@@ -219,31 +384,38 @@ class SessionManager:
             self._cleanup_expired_unlocked()
 
             token = secrets.token_urlsafe(48)
-            csrf_token = secrets.token_urlsafe(32)
             now = time.time()
             session = Session(
                 user=user,
-                role=role,
+                role=portal_role(role),
                 token=token,
                 created_at=now,
                 expires_at=now + self.SESSION_DURATION,
                 ip=ip,
-                csrf_token=csrf_token,
+                csrf_token=csrf_token_for(token),
                 password_fingerprint=password_fingerprint,
+                digest=session_digest(token),
             )
             self._sessions[token] = session
+            self._save()
             logger.info("Created session for user '%s' from %s", user, ip)
             return token
 
     def validate_session(self, token: str) -> Session | None:
         """Validate a session token. Returns Session if valid."""
         with self._lock:
+            if self._file is not None and self._file.problem is not None \
+                    and time.monotonic() >= self._file.retry_at:
+                self._save()            # the disk refused before: tried again once a minute
             session = self._sessions.get(token)
             if session is None:
-                return None
+                if not token or not self._restored:
+                    return None
+                return self._take_over(token)
 
             if time.time() > session.expires_at:
                 del self._sessions[token]
+                self._save()
                 return None
 
             return session
@@ -252,11 +424,16 @@ class SessionManager:
         """Logout - remove session."""
         with self._lock:
             session = self._sessions.pop(token, None)
+            if session is None and token and self._restored:
+                # signed out with the cookie of the run before, as the first
+                # thing after the restart
+                session = self._restored.pop(session_digest(token), None)
             if session is not None:
+                self._save()
                 logger.info("Destroyed session for user '%s'", session.user)
 
     def cleanup_expired(self) -> None:
-        """Remove expired sessions (public entry — acquires lock)."""
+        """Remove expired sessions (public entry - acquires lock)."""
         with self._lock:
             self._cleanup_expired_unlocked()
 
@@ -269,8 +446,34 @@ class SessionManager:
         ]
         for token in expired:
             del self._sessions[token]
-        if expired:
-            logger.debug("Cleaned up %d expired sessions", len(expired))
+        waiting = [digest for digest, session in self._restored.items() if now > session.expires_at]
+        for digest in waiting:
+            del self._restored[digest]
+        if expired or waiting:
+            self._save()
+            logger.debug("Cleaned up %d expired sessions", len(expired) + len(waiting))
+
+
+# Failed sign-ins against one account from all addresses together, within
+# LoginRateLimiter.WINDOW. A hundred times what one address gets: an account
+# that a whole team shares, where a few people mistype every minute, stays far
+# below it, and a caller who changes address for every guess is held to it.
+MAX_ACCOUNT_ATTEMPTS = 500
+# An account name is counted by its first characters (it is text from a form),
+# and the accounts counted are swept of the idle ones above this many.
+ACCOUNT_KEY_LENGTH = 64
+MAX_ACCOUNTS_REMEMBERED = 500
+
+
+class _Attempt(float):
+    """The time of one failed attempt, with the account it was for."""
+
+    __slots__ = ("account",)
+
+    def __new__(cls, when: float, account: str = "") -> "_Attempt":
+        attempt = super().__new__(cls, when)
+        attempt.account = account
+        return attempt
 
 
 class LoginRateLimiter:
@@ -285,10 +488,21 @@ class LoginRateLimiter:
 
     MAX_ATTEMPTS = 5
     WINDOW = 300  # 5 minutes rolling window
+    #: password checks of one address that may run at the same moment
+    MAX_IN_FLIGHT = 50
 
     def __init__(self) -> None:
         self._attempts: dict[str, list[float]] = {}
+        # account name -> failed attempts against it, whatever the address
+        self._account_attempts: dict[str, list[float]] = {}
+        # address -> password checks that run at the moment (see checking())
+        self._in_flight: dict[str, int] = {}
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _account_key(account: str | None) -> str:
+        # as typed, but bounded: this is text from a login form
+        return str(account or "").strip()[:ACCOUNT_KEY_LENGTH]
 
     def _purge(self, ip: str, now: float) -> list[float]:
         """Return attempts for ip within WINDOW (may mutate in-place)."""
@@ -299,27 +513,83 @@ class LoginRateLimiter:
             self._attempts.pop(ip, None)
         return attempts
 
-    def check(self, ip: str) -> bool:
-        """Returns True if the IP is allowed to attempt login."""
+    def check(self, ip: str, account: str | None = None) -> bool:
+        """Returns True if the IP is allowed to attempt login - and, when
+        *account* is given, that account has not been guessed at too often."""
         with self._lock:
             now = time.time()
             attempts = self._purge(ip, now)
-            return len(attempts) < self.MAX_ATTEMPTS
+            if len(attempts) >= self.MAX_ATTEMPTS:
+                return False
+            # The password is checked off the event loop, and requests sent at
+            # the same moment all pass a count of the answered ones: without a
+            # bound on those that run, one burst was any number of guesses.
+            # People behind one address (an office, a proxy that is not in
+            # trusted_proxies) do sign in at the same moment, so the bound is
+            # far above MAX_ATTEMPTS.
+            if self._in_flight.get(ip, 0) >= self.MAX_IN_FLIGHT:
+                return False
+            key = self._account_key(account)
+            if not key:
+                return True
+            against = [t for t in self._account_attempts.get(key, []) if now - t < self.WINDOW]
+            return len(against) < MAX_ACCOUNT_ATTEMPTS
 
-    def record_attempt(self, ip: str) -> None:
-        """Record a failed login attempt."""
+    @contextlib.contextmanager
+    def checking(self, ip: str):
+        """Around the password check of one sign-in from *ip*: entered right
+        after :meth:`check` said yes (no ``await`` between the two), left once
+        the answer is there, before the attempt is recorded or reset."""
+        with self._lock:
+            self._in_flight[ip] = self._in_flight.get(ip, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                left = self._in_flight.get(ip, 0) - 1
+                if left > 0:
+                    self._in_flight[ip] = left
+                else:
+                    self._in_flight.pop(ip, None)
+
+    def record_attempt(self, ip: str, account: str | None = None) -> None:
+        """Record a failed login attempt, against *account* when it is given."""
         with self._lock:
             now = time.time()
             attempts = self._purge(ip, now)
-            attempts.append(now)
+            key = self._account_key(account)
+            attempts.append(_Attempt(now, key))
             self._attempts[ip] = attempts
             # Periodic cleanup: remove stale IPs to prevent memory leak
             if len(self._attempts) > 500:
                 stale = [k for k, v in self._attempts.items() if not v or now - v[-1] > self.WINDOW]
                 for k in stale:
                     del self._attempts[k]
+            if key:
+                against = [t for t in self._account_attempts.get(key, []) if now - t < self.WINDOW]
+                against.append(now)
+                self._account_attempts[key] = against
+                if len(self._account_attempts) > MAX_ACCOUNTS_REMEMBERED:
+                    for k in [k for k, v in self._account_attempts.items() if not v or now - v[-1] > self.WINDOW]:
+                        del self._account_attempts[k]
 
-    def reset(self, ip: str) -> None:
-        """Reset attempts after successful login."""
+    def reset(self, ip: str, account: str | None = None) -> None:
+        """Reset attempts after successful login.
+
+        With *account*, only the failures against that account are forgotten:
+        the ones this address made, and the count kept for the account. The
+        guesses the address made at other accounts stay. Without it, signing
+        in with an account of one's own between the guesses at another one
+        cleared the count every time.
+        """
         with self._lock:
-            self._attempts.pop(ip, None)
+            key = self._account_key(account)
+            if not key:
+                self._attempts.pop(ip, None)
+                return
+            kept = [t for t in self._attempts.get(ip, []) if getattr(t, "account", "") != key]
+            if kept:
+                self._attempts[ip] = kept
+            else:
+                self._attempts.pop(ip, None)
+            self._account_attempts.pop(key, None)

@@ -25,8 +25,8 @@
 {% if can_delete and tokens %}
 <div id="bulk-bar" class="bulk-bar" hidden>
     <span aria-live="polite"><span class="bulk-bar-count" id="bulk-count">0</span> <span id="bulk-noun" data-one="token" data-many="tokens">tokens</span> selected</span>
-    <button type="button" class="btn btn-danger btn-sm" onclick="bulkDelete('token', '/tokens/bulk-delete')">Delete selected</button>
-    <button type="button" class="btn btn-ghost btn-sm" onclick="bulkSelectAll(false)">Clear selection</button>
+    <button type="button" class="btn btn-danger btn-sm" onclick="bulkDelete('token', '/tokens/bulk-delete')">Delete Selected</button>
+    <button type="button" class="btn btn-ghost btn-sm" onclick="bulkSelectAll(false)">Clear Selection</button>
 </div>
 <form id="bulk-delete-form" method="post" action="/tokens/bulk-delete" style="display:none;">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -106,6 +106,8 @@
                                data-name="{{ token.name }}">{{ token.name }}</a>
                         </span>
                     </span>
+                    {# who was shown the secret: an admin reviews these when that user leaves #}
+                    {% if token.created_by %}<div class="text-sm text-muted token-created-by">created by {{ token.created_by }}</div>{% endif %}
                 </td>
                 <td>
                     <code class="monospace">{{ token.token_prefix }}</code>
@@ -169,6 +171,11 @@
                           tabindex="0"
                           data-tooltip="Report e-mail - token may send generated reports to the allowed recipients, without any other write.">@</span>
                     {% endif %}
+                    {% if token.allow_metrics %}
+                    <span class="badge badge-muted"
+                          tabindex="0"
+                          data-tooltip="Metrics - token may read GET /metrics, with the names of all tokens and what they call.">metrics</span>
+                    {% endif %}
                     {% if not token.allow_report %}
                     <span class="badge badge-muted"
                           tabindex="0"
@@ -210,7 +217,7 @@
                            is the destructive action and operators
                            rely on reading the word before they click
                            it. #}
-                        {# can_manage is false for a token whose scopes are above the
+                        {# can_manage is false for a token whose scopes or rights are above the
                            signed-in role: the handlers refuse it, so no buttons. #}
                         {% set _manage = can_edit and ((token.id in manageable_token_ids) if manageable_token_ids is defined else true) %}
                         {% if _manage %}
@@ -292,7 +299,7 @@
                         <div class="empty-state-icon" aria-hidden="true">&#x1F511;</div>
                         <div class="empty-state-text">No tokens created yet</div>
                         {% if can_edit %}
-                        <a href="/tokens/create" class="btn btn-primary">Create your first token</a>
+                        <a href="/tokens/create" class="btn btn-primary">Create Your First Token</a>
                         {% else %}
                         <div class="text-muted text-sm">An operator or an administrator creates tokens.</div>
                         {% endif %}
