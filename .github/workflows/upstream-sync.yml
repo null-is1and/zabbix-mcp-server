@@ -50,13 +50,23 @@ jobs:
           BRANCH="upstream-sync/main"
           git checkout -B "$BRANCH"
 
-          # Attempt a clean merge. If it conflicts, fail loudly so a human resolves
-          # the divergence between our local additions and upstream.
-          if ! git merge --no-edit upstream/${UPSTREAM_BRANCH}; then
-            echo "::error::Merge conflict with upstream — resolve manually."
+          # publish.yml is the fork's own: upstream uses the same file name for its
+          # release workflow, so ours is always kept. A conflict in any other file
+          # still fails loudly so a human resolves the divergence.
+          KEEP_OURS=".github/workflows/publish.yml"
+          git merge --no-ff --no-commit "upstream/${UPSTREAM_BRANCH}" || true
+          if ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+            echo "::error::The merge with upstream could not be started."
+            exit 1
+          fi
+          git checkout HEAD -- "$KEEP_OURS"
+          CONFLICTS=$(git diff --name-only --diff-filter=U)
+          if [ -n "$CONFLICTS" ]; then
+            echo "::error::Merge conflict with upstream — resolve manually: $(echo "$CONFLICTS" | tr '\n' ' ')"
             git merge --abort
             exit 1
           fi
+          git commit --no-edit
 
           git push --force origin "$BRANCH"
 
