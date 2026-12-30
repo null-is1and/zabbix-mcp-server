@@ -3,7 +3,7 @@ name: Track upstream — initMAX/zabbix-mcp-server
 # This repo is a fork of initMAX/zabbix-mcp-server with local additions (CI,
 # Dockerfile, GHCR publish). It cannot fast-forward, so this job opens a PR that
 # merges the latest upstream main into our main when upstream is ahead. Merging
-# the PR is a push to main, which triggers publish.yml to rebuild + push the image.
+# the PR is a push to main, which triggers publish-fork.yml to rebuild + push the image.
 on:
   schedule:
     - cron: "0 6 * * 1" # Mondays 06:00 UTC
@@ -50,30 +50,20 @@ jobs:
           BRANCH="upstream-sync/main"
           git checkout -B "$BRANCH"
 
-          # publish.yml is the fork's own: upstream uses the same file name for its
-          # release workflow, so ours is always kept. A conflict in any other file
-          # still fails loudly so a human resolves the divergence.
-          KEEP_OURS=".github/workflows/publish.yml"
-          git merge --no-ff --no-commit "upstream/${UPSTREAM_BRANCH}" || true
-          if ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then
-            echo "::error::The merge with upstream could not be started."
-            exit 1
-          fi
-          git checkout HEAD -- "$KEEP_OURS"
-          CONFLICTS=$(git diff --name-only --diff-filter=U)
-          if [ -n "$CONFLICTS" ]; then
-            echo "::error::Merge conflict with upstream — resolve manually: $(echo "$CONFLICTS" | tr '\n' ' ')"
+          # Attempt a clean merge. If it conflicts, fail loudly so a human resolves
+          # the divergence between our local additions and upstream.
+          if ! git merge --no-edit upstream/${UPSTREAM_BRANCH}; then
+            echo "::error::Merge conflict with upstream — resolve manually."
             git merge --abort
             exit 1
           fi
-          git commit --no-edit
 
           git push --force origin "$BRANCH"
 
           TITLE="chore: sync ${{ steps.check.outputs.behind }} commit(s) from upstream initMAX/zabbix-mcp-server"
           BODY="Automated upstream sync. Merges \`initMAX/zabbix-mcp-server:main\` into our fork (behind by ${{ steps.check.outputs.behind }} commit(s)). This PR is refreshed in place by each weekly run until it is merged.
 
-          **Before merge:** check that the Tests workflow passed on this PR and that the tool surface the proxy depends on is intact. Merging triggers publish.yml to rebuild and push the image, and DIUN then redeploys the Zabbix MCP sidecars."
+          **Before merge:** check that the Tests workflow passed on this PR and that the tool surface the proxy depends on is intact. Merging triggers publish-fork.yml to rebuild and push the image, and DIUN then redeploys the Zabbix MCP sidecars."
 
           # --repo is required: this repo is a fork, and gh otherwise resolves the
           # base repo to the parent (initMAX).
